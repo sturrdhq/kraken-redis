@@ -1,0 +1,120 @@
+/// A single key-value pair inside a RESP3 map reply.
+pub struct MapEntry {
+    pub key: Value
+    pub value: Value
+}
+
+/// Decoded RESP2 or RESP3 value returned by Redis / Valkey.
+pub enum Value {
+    Simple(str)
+    Error(str)
+    Int(int)
+    Double(float)
+    Bool(bool)
+    Bulk([u8])
+    Null
+    Array([Value])
+    Map([MapEntry])
+
+    pub fn is_null(&self) -> bool {
+        return when self {
+            Null { true }
+            _ { false }
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        return when self {
+            Simple(s) { s == "OK" }
+            _ { false }
+        }
+    }
+
+    /// Returns the value as a UTF-8 string (for Simple, Bulk, or Int).
+    pub fn as_str(&self) -> str? {
+        return when self {
+            Simple(s) { s.copy() }
+            Bulk(bytes) {
+                if let t = bytes.text() { t.copy() } else { none }
+            }
+            Int(n) { f"{n}" }
+            _ { none }
+        }
+    }
+
+    /// Returns raw bytes for a Bulk or Simple string reply.
+    pub fn as_bytes(&self) -> [u8]? {
+        return when self {
+            Bulk(bytes) { bytes.copy() }
+            Simple(s) {
+                let mut out: [u8] = []
+                for b in s.bytes() { out.push(b) }
+                out
+            }
+            _ { none }
+        }
+    }
+
+    /// Returns the integer value (from an Int reply, or parsed from Bulk/Simple).
+    pub fn as_int(&self) -> int? {
+        return when self {
+            Int(n) { n }
+            Simple(s) { s.parse_int() }
+            Bulk(bytes) {
+                if let t = bytes.text() { t.parse_int() } else { none }
+            }
+            _ { none }
+        }
+    }
+
+    pub fn as_bool(&self) -> bool? {
+        return when self {
+            Bool(b) { b }
+            Int(n) { n != 0 }
+            _ { none }
+        }
+    }
+
+    pub fn as_array(&self) -> &[Value]? from self {
+        return when self {
+            Array(items) { items }
+            _ { none }
+        }
+    }
+}
+
+/// Encodes a Redis command from string arguments as a RESP array of bulk strings.
+pub fn encode_command(args: &[&str]) -> [u8] {
+    let mut out: [u8] = []
+    out.reserve(args.len() * 16 + 16)
+    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
+    for arg in args {
+        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
+        push_str_bytes(&mut out, arg)
+        out.push('\r')
+        out.push('\n')
+    }
+    return out
+}
+
+/// Encodes a binary-safe Redis command from raw byte slices.
+pub fn encode_command_bytes(args: &[[u8]]) -> [u8] {
+    let mut out: [u8] = []
+    out.reserve(args.len() * 16 + 16)
+    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
+    for arg in args {
+        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
+        for b in arg {
+            out.push(b)
+        }
+        out.push('\r')
+        out.push('\n')
+    }
+    return out
+}
+
+pub fn push_str_bytes(out: &mut [u8], text: &str) {
+    for b in text.bytes() {
+        out.push(b)
+    }
+}

@@ -1,0 +1,127 @@
+/// Connection settings for a Redis / Valkey client.
+pub struct Config {
+    pub host: str
+    pub port: u16
+    pub username: str?
+    pub password: str?
+    pub db: int
+    pub use_tls: bool
+    pub timeout_ms: int
+
+    pub fn new(host: &str, port: u16) -> Config {
+        return Config(
+            host: host.copy(),
+            port: port,
+            username: none,
+            password: none,
+            db: 0,
+            use_tls: false,
+            timeout_ms: 10000,
+        )
+    }
+
+    pub fn with_password(self, password: &str) -> Config {
+        let mut next = self
+        next.password = password.copy()
+        return next
+    }
+
+    pub fn with_auth(self, username: &str, password: &str) -> Config {
+        let mut next = self
+        next.username = username.copy()
+        next.password = password.copy()
+        return next
+    }
+
+    pub fn with_db(self, db: int) -> Config {
+        let mut next = self
+        next.db = db.max(0)
+        return next
+    }
+
+    pub fn with_tls(self, enabled: bool) -> Config {
+        let mut next = self
+        next.use_tls = enabled
+        return next
+    }
+
+    pub fn with_timeout(self, ms: int) -> Config {
+        let mut next = self
+        next.timeout_ms = ms
+        return next
+    }
+
+    /// Parses `redis://[user:pass@]host[:port][/db]` or `rediss://...` (TLS).
+    pub fn parse_url(url: &str) -> Config fails str {
+        let s = url.trim()
+        let mut use_tls = false
+        let mut rest: &str = ""
+        if let stripped = s.strip_prefix("rediss://") {
+            use_tls = true
+            rest = stripped
+        } else if let stripped = s.strip_prefix("redis://") {
+            rest = stripped
+        } else {
+            fail f"invalid Redis URL '{url}' (expected redis:// or rediss://)"
+        }
+
+        let mut username: str? = none
+        let mut password: str? = none
+        let mut host_and_path = rest
+        if let at = rest.find("@") {
+            let auth = rest.slice(0, at) else ""
+            host_and_path = rest.slice(at + 1, rest.len()) else ""
+            if let colon = auth.find(":") {
+                let u = auth.slice(0, colon) else ""
+                let p = auth.slice(colon + 1, auth.len()) else ""
+                if !u.is_empty() {
+                    username = u.copy()
+                }
+                if !p.is_empty() {
+                    password = p.copy()
+                }
+            } else if !auth.is_empty() {
+                password = auth.copy()
+            }
+        }
+
+        let mut host_port = host_and_path
+        let mut db = 0
+        if let slash = host_and_path.find("/") {
+            host_port = host_and_path.slice(0, slash) else ""
+            let db_str = (host_and_path.slice(slash + 1, host_and_path.len()) else "").trim()
+            if !db_str.is_empty() {
+                db = db_str.parse_int() else { fail f"invalid database index '{db_str}'" }
+                if db < 0 {
+                    fail f"database index must be non-negative: {db}"
+                }
+            }
+        }
+
+        let mut host: &str = host_port
+        let mut port: u16 = 6379u16
+        if let colon = host_port.find(":") {
+            host = host_port.slice(0, colon) else ""
+            let port_str = host_port.slice(colon + 1, host_port.len()) else ""
+            let parsed = port_str.parse_int() else { fail f"invalid port '{port_str}'" }
+            if parsed < 1 || parsed > 65535 {
+                fail f"port out of range: {parsed}"
+            }
+            port = parsed as u16
+        }
+
+        if host.is_empty() {
+            fail f"missing host in Redis URL '{url}'"
+        }
+
+        return Config(
+            host: host.copy(),
+            port: port,
+            username: username,
+            password: password,
+            db: db,
+            use_tls: use_tls,
+            timeout_ms: 10000,
+        )
+    }
+}
