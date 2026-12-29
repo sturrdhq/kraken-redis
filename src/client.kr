@@ -1,4 +1,7 @@
+import "std/clock"
 import "std/net"
+import "std/sync"
+import Mutex from "std/sync"
 import "std/tls"
 
 enum Transport {
@@ -20,12 +23,6 @@ enum Transport {
     }
 }
 
-/// A message delivered on a subscribed Pub/Sub channel.
-pub struct PubSubMessage {
-    pub channel: str
-    pub payload: str
-}
-
 /// Batches multiple commands into a single network write (`Client.exec_pipeline`).
 pub struct Pipeline {
     wire: [u8]
@@ -38,6 +35,15 @@ pub struct Pipeline {
     /// Appends a command to the pipeline batch.
     pub fn cmd(&mut self, args: &[&str]) {
         let encoded = encode_command(args)
+        for b in &encoded {
+            self.wire.push(b)
+        }
+        self.count += 1
+    }
+
+    /// Appends a command from owned strings to the pipeline batch.
+    pub fn cmd_owned(&mut self, args: &[str]) {
+        let encoded = encode_command_owned(args)
         for b in &encoded {
             self.wire.push(b)
         }
@@ -67,19 +73,22 @@ pub struct Pipeline {
     }
 }
 
-/// A connected Redis / Valkey client supporting RESP2/RESP3 commands, pipelining, and Pub/Sub.
+/// A connected Redis / Valkey client supporting RESP2/RESP3 commands, sorted sets,
+/// transactions (`MULTI`/`EXEC`/`WATCH`), Lua scripting, Streams, cursor scanning,
+/// pipelining, pattern Pub/Sub, and connection pooling.
 pub struct Client {
     io: Transport
     buf: [u8]
     pos: usize
     pub timeout_ms: int
+    is_broken: bool
 
     /// Connects to a plain TCP Redis server at `host:port`.
     pub fn connect(host: &str, port: u16) -> Client fails str {
         return try Client.connect_config(&Config.new(host, port))
     }
 
-    /// Connects using a `redis://` or `rediss://` URL (automatically running `AUTH` and `SELECT`).
+    /// Connects using a `redis://` or `rediss://` URL (running `HELLO 3`, `AUTH`, and `SELECT` as configured).
     pub fn connect_url(url: &str) -> Client fails str {
         let cfg = try Config.parse_url(url)
         return try Client.connect_config(&cfg)
@@ -88,31 +97,78 @@ pub struct Client {
     /// Connects using an explicit `Config`.
     pub fn connect_config(cfg: &Config) -> Client fails str {
         let transport = if cfg.use_tls {
-            Transport.Tls(try tls.TlsStream.connect(&cfg.host, cfg.port, cfg.timeout_ms))
+            if let pem = &cfg.ca_pem {
+                let trust = try tls.Trust.from_pem(pem)
+                Transport.Tls(
+                    try tls.TlsStream.connect_with(&cfg.host, cfg.port, "", &trust, cfg.timeout_ms),
+                )
+            } else {
+                Transport.Tls(try tls.TlsStream.connect(&cfg.host, cfg.port, cfg.timeout_ms))
+            }
         } else {
             Transport.Plain(try net.TcpStream.connect(&cfg.host, cfg.port, cfg.timeout_ms))
         }
 
-        let mut client = Client(io: transport, buf: [], pos: 0, timeout_ms: cfg.timeout_ms)
+        let mut client = Client(
+            io: transport,
+            buf: [],
+            pos: 0,
+            timeout_ms: cfg.timeout_ms,
+            is_broken: false,
+        )
 
-        if let pass = &cfg.password {
+        if cfg.resp3 {
+            if let pass = &cfg.password {
+                let user = &cfg.username else "default"
+                let _ = try client.cmd(&["HELLO", "3", "AUTH", user, pass])
+            } else {
+                let _ = try client.hello(3)
+            }
+        } else if let pass = &cfg.password {
             if let user = &cfg.username {
                 try client.auth_user(user, pass)
             } else {
                 try client.auth(pass)
             }
         }
+
         if cfg.db > 0 {
             try client.select(cfg.db)
+        }
+        if let name = &cfg.client_name {
+            if !name.is_empty() {
+                let _ = try client.cmd(&["CLIENT", "SETNAME", name])
+            }
         }
         return client
     }
 
+    pub fn is_closed(&self) -> bool {
+        return self.is_broken
+    }
+
+    pub fn close(self) {
+        let mut s = self
+        if !s.is_broken {
+            let wire = encode_command(&["QUIT"])
+            s.io.write_all(&wire, 500) else _ {}
+            s.is_broken = true
+        }
+    }
+
     /// Sends a raw Redis command and returns the decoded RESP `Value`.
-    /// Fails if Redis returns an `-ERR` reply.
+    /// Fails if Redis returns an `-ERR` or `!` BlobError reply.
     pub fn cmd(&mut self, args: &[&str]) -> Value fails str {
         let wire = encode_command(args)
-        try self.io.write_all(&wire, self.timeout_ms)
+        try self.send_raw(&wire)
+        let reply = try self.read_value()
+        return try check_error(reply)
+    }
+
+    /// Sends a raw Redis command from owned strings and returns the decoded RESP `Value`.
+    pub fn cmd_owned(&mut self, args: &[str]) -> Value fails str {
+        let wire = encode_command_owned(args)
+        try self.send_raw(&wire)
         let reply = try self.read_value()
         return try check_error(reply)
     }
@@ -120,18 +176,18 @@ pub struct Client {
     /// Sends a raw binary-safe Redis command and returns the decoded RESP `Value`.
     pub fn cmd_bytes(&mut self, args: &[[u8]]) -> Value fails str {
         let wire = encode_command_bytes(args)
-        try self.io.write_all(&wire, self.timeout_ms)
+        try self.send_raw(&wire)
         let reply = try self.read_value()
         return try check_error(reply)
     }
 
     /// Sends all queued commands in `pipe` in one write and reads every reply in order.
-    /// Individual Redis `-ERR` replies are returned as `Value.Error(...)` inside the list.
+    /// Individual Redis error replies are returned as `Value.Error` / `Value.BlobError` inside the list.
     pub fn exec_pipeline(&mut self, pipe: &Pipeline) -> [Value] fails str {
         if pipe.is_empty() {
             return []
         }
-        try self.io.write_all(&pipe.wire, self.timeout_ms)
+        try self.send_raw(&pipe.wire)
         let mut replies: [Value] = []
         replies.reserve(pipe.count)
         let mut i = 0usize
@@ -143,6 +199,11 @@ pub struct Client {
     }
 
     // --- Connection & Server ---
+
+    pub fn hello(&mut self, proto: int) -> Value fails str {
+        let p = f"{proto}"
+        return try self.cmd(&["HELLO", &p])
+    }
 
     pub fn ping(&mut self) -> str fails str {
         let v = try self.cmd(&["PING"])
@@ -166,19 +227,21 @@ pub struct Client {
 
     pub fn get(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["GET", key])
-        if v.is_null() {
-            return none
-        }
+        if v.is_null() { return none }
         let s = v.as_str() else { fail str("GET reply is not valid UTF-8") }
         return s
     }
 
     pub fn get_bytes(&mut self, key: &str) -> [u8]? fails str {
         let v = try self.cmd(&["GET", key])
-        if v.is_null() {
-            return none
-        }
+        if v.is_null() { return none }
         return v.as_bytes()
+    }
+
+    pub fn getdel(&mut self, key: &str) -> str? fails str {
+        let v = try self.cmd(&["GETDEL", key])
+        if v.is_null() { return none }
+        return v.as_str()
     }
 
     pub fn set(&mut self, key: &str, value: &str) fails str {
@@ -211,10 +274,19 @@ pub struct Client {
         return v.is_ok()
     }
 
-    pub fn mget(&mut self, keys: &[&str]) -> [str?] fails str {
-        if keys.is_empty() {
-            return []
+    pub fn mset(&mut self, pairs: &[FieldValue]) fails str {
+        if pairs.is_empty() { return }
+        let mut args: [str] = [str("MSET")]
+        args.reserve(1 + pairs.len() * 2)
+        for p in pairs {
+            args.push(p.field.copy())
+            args.push(p.value.copy())
         }
+        let _ = try self.cmd_owned(&args)
+    }
+
+    pub fn mget(&mut self, keys: &[&str]) -> [str?] fails str {
+        if keys.is_empty() { return [] }
         let mut args: [&str] = ["MGET"]
         for k in keys { args.push(k) }
         let v = try self.cmd(&args)
@@ -240,6 +312,12 @@ pub struct Client {
         let d = f"{delta}"
         let v = try self.cmd(&["INCRBY", key, &d])
         return v.as_int() else { fail str("expected integer reply from INCRBY") }
+    }
+
+    pub fn incr_by_float(&mut self, key: &str, delta: float) -> float fails str {
+        let d = f"{delta}"
+        let v = try self.cmd(&["INCRBYFLOAT", key, &d])
+        return v.as_float() else { fail str("expected float reply from INCRBYFLOAT") }
     }
 
     pub fn decr(&mut self, key: &str) -> int fails str {
@@ -273,9 +351,34 @@ pub struct Client {
         return (v.as_int() else 0) > 0
     }
 
+    pub fn pexpire(&mut self, key: &str, ttl_ms: int) -> bool fails str {
+        let ttl = f"{ttl_ms}"
+        let v = try self.cmd(&["PEXPIRE", key, &ttl])
+        return (v.as_int() else 0) > 0
+    }
+
     pub fn ttl(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["TTL", key])
         return v.as_int() else { fail str("expected integer reply from TTL") }
+    }
+
+    pub fn pttl(&mut self, key: &str) -> int fails str {
+        let v = try self.cmd(&["PTTL", key])
+        return v.as_int() else { fail str("expected integer reply from PTTL") }
+    }
+
+    pub fn persist(&mut self, key: &str) -> bool fails str {
+        let v = try self.cmd(&["PERSIST", key])
+        return (v.as_int() else 0) > 0
+    }
+
+    pub fn key_type(&mut self, key: &str) -> str fails str {
+        let v = try self.cmd(&["TYPE", key])
+        return v.as_str() else str("none")
+    }
+
+    pub fn rename(&mut self, old_key: &str, new_key: &str) fails str {
+        let _ = try self.cmd(&["RENAME", old_key, new_key])
     }
 
     // --- Hashes ---
@@ -291,34 +394,48 @@ pub struct Client {
         return v.as_str()
     }
 
+    pub fn hmget(&mut self, key: &str, fields: &[&str]) -> [str?] fails str {
+        if fields.is_empty() { return [] }
+        let mut args: [&str] = ["HMGET", key]
+        for f in fields { args.push(f) }
+        let v = try self.cmd(&args)
+        let items = v.as_array() else { fail str("expected array reply from HMGET") }
+        let mut out: [str?] = []
+        out.reserve(items.len())
+        for item in items {
+            if item.is_null() { out.push(none) } else { out.push(item.as_str()) }
+        }
+        return out
+    }
+
     pub fn hdel(&mut self, key: &str, field: &str) -> int fails str {
         let v = try self.cmd(&["HDEL", key, field])
         return v.as_int() else 0
     }
 
+    pub fn hexists(&mut self, key: &str, field: &str) -> bool fails str {
+        let v = try self.cmd(&["HEXISTS", key, field])
+        return (v.as_int() else 0) > 0
+    }
+
+    pub fn hlen(&mut self, key: &str) -> int fails str {
+        let v = try self.cmd(&["HLEN", key])
+        return v.as_int() else 0
+    }
+
+    pub fn hkeys(&mut self, key: &str) -> [str] fails str {
+        let v = try self.cmd(&["HKEYS", key])
+        return try value_to_str_list(&v, "HKEYS")
+    }
+
+    pub fn hvals(&mut self, key: &str) -> [str] fails str {
+        let v = try self.cmd(&["HVALS", key])
+        return try value_to_str_list(&v, "HVALS")
+    }
+
     pub fn hgetall(&mut self, key: &str) -> [str: str] fails str {
         let v = try self.cmd(&["HGETALL", key])
-        let mut out: [str: str] = [:]
-        when &v {
-            Array(items) {
-                let mut i = 0usize
-                while i + 1 < items.len() {
-                    let k = items[i].as_str() else ""
-                    let val = items[i + 1].as_str() else ""
-                    out[k] = val
-                    i += 2
-                }
-            }
-            Map(entries) {
-                for entry in entries {
-                    let k = entry.key.as_str() else ""
-                    let val = entry.value.as_str() else ""
-                    out[k] = val
-                }
-            }
-            _ { fail str("unexpected reply type for HGETALL") }
-        }
-        return out
+        return try value_to_str_map(&v, "HGETALL")
     }
 
     // --- Lists ---
@@ -345,6 +462,29 @@ pub struct Client {
         return v.as_str()
     }
 
+    pub fn blpop(&mut self, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
+        return try self.blocking_pop("BLPOP", keys, timeout_secs)
+    }
+
+    pub fn brpop(&mut self, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
+        return try self.blocking_pop("BRPOP", keys, timeout_secs)
+    }
+
+    fn blocking_pop(&mut self, op: &str, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
+        if keys.is_empty() { return none }
+        let mut args: [str] = [op.copy()]
+        for k in keys { args.push(k.copy()) }
+        args.push(f"{timeout_secs}")
+        let v = try self.cmd_owned(&args)
+        if v.is_null() { return none }
+        let items = v.as_array() else { fail f"expected array reply from {op}" }
+        if items.len() < 2 { return none }
+        return PopItem(
+            key: items[0].as_str() else str(""),
+            value: items[1].as_str() else str(""),
+        )
+    }
+
     pub fn llen(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["LLEN", key])
         return v.as_int() else 0
@@ -354,15 +494,7 @@ pub struct Client {
         let s = f"{start}"
         let e = f"{stop}"
         let v = try self.cmd(&["LRANGE", key, &s, &e])
-        let items = v.as_array() else { fail str("expected array reply from LRANGE") }
-        let mut out: [str] = []
-        out.reserve(items.len())
-        for item in items {
-            if let text = item.as_str() {
-                out.push(text)
-            }
-        }
-        return out
+        return try value_to_str_list(&v, "LRANGE")
     }
 
     // --- Sets ---
@@ -377,6 +509,11 @@ pub struct Client {
         return v.as_int() else 0
     }
 
+    pub fn scard(&mut self, key: &str) -> int fails str {
+        let v = try self.cmd(&["SCARD", key])
+        return v.as_int() else 0
+    }
+
     pub fn sismember(&mut self, key: &str, member: &str) -> bool fails str {
         let v = try self.cmd(&["SISMEMBER", key, member])
         return (v.as_int() else 0) > 0
@@ -384,18 +521,326 @@ pub struct Client {
 
     pub fn smembers(&mut self, key: &str) -> [str] fails str {
         let v = try self.cmd(&["SMEMBERS", key])
-        let items = v.as_array() else { fail str("expected array reply from SMEMBERS") }
-        let mut out: [str] = []
-        out.reserve(items.len())
-        for item in items {
-            if let text = item.as_str() {
-                out.push(text)
-            }
-        }
-        return out
+        return try value_to_str_list(&v, "SMEMBERS")
     }
 
-    // --- Pub/Sub ---
+    pub fn sunion(&mut self, keys: &[&str]) -> [str] fails str {
+        if keys.is_empty() { return [] }
+        let mut args: [&str] = ["SUNION"]
+        for k in keys { args.push(k) }
+        let v = try self.cmd(&args)
+        return try value_to_str_list(&v, "SUNION")
+    }
+
+    pub fn sinter(&mut self, keys: &[&str]) -> [str] fails str {
+        if keys.is_empty() { return [] }
+        let mut args: [&str] = ["SINTER"]
+        for k in keys { args.push(k) }
+        let v = try self.cmd(&args)
+        return try value_to_str_list(&v, "SINTER")
+    }
+
+    pub fn sdiff(&mut self, keys: &[&str]) -> [str] fails str {
+        if keys.is_empty() { return [] }
+        let mut args: [&str] = ["SDIFF"]
+        for k in keys { args.push(k) }
+        let v = try self.cmd(&args)
+        return try value_to_str_list(&v, "SDIFF")
+    }
+
+    // --- Sorted Sets (ZSET) ---
+
+    pub fn zadd(&mut self, key: &str, score: float, member: &str) -> int fails str {
+        let sc = f"{score}"
+        let v = try self.cmd(&["ZADD", key, &sc, member])
+        return v.as_int() else 0
+    }
+
+    pub fn zadd_many(&mut self, key: &str, members: &[ZMember]) -> int fails str {
+        if members.is_empty() { return 0 }
+        let mut args: [str] = [str("ZADD"), key.copy()]
+        args.reserve(2 + members.len() * 2)
+        for m in members {
+            args.push(f"{m.score}")
+            args.push(m.member.copy())
+        }
+        let v = try self.cmd_owned(&args)
+        return v.as_int() else 0
+    }
+
+    pub fn zrem(&mut self, key: &str, member: &str) -> int fails str {
+        let v = try self.cmd(&["ZREM", key, member])
+        return v.as_int() else 0
+    }
+
+    pub fn zscore(&mut self, key: &str, member: &str) -> float? fails str {
+        let v = try self.cmd(&["ZSCORE", key, member])
+        if v.is_null() { return none }
+        return v.as_float()
+    }
+
+    pub fn zrank(&mut self, key: &str, member: &str) -> int? fails str {
+        let v = try self.cmd(&["ZRANK", key, member])
+        if v.is_null() { return none }
+        return v.as_int()
+    }
+
+    pub fn zrevrank(&mut self, key: &str, member: &str) -> int? fails str {
+        let v = try self.cmd(&["ZREVRANK", key, member])
+        if v.is_null() { return none }
+        return v.as_int()
+    }
+
+    pub fn zcard(&mut self, key: &str) -> int fails str {
+        let v = try self.cmd(&["ZCARD", key])
+        return v.as_int() else 0
+    }
+
+    pub fn zincrby(&mut self, key: &str, delta: float, member: &str) -> float fails str {
+        let d = f"{delta}"
+        let v = try self.cmd(&["ZINCRBY", key, &d, member])
+        return v.as_float() else { fail str("expected float reply from ZINCRBY") }
+    }
+
+    pub fn zrange(&mut self, key: &str, start: int, stop: int) -> [str] fails str {
+        let s = f"{start}"
+        let e = f"{stop}"
+        let v = try self.cmd(&["ZRANGE", key, &s, &e])
+        return try value_to_str_list(&v, "ZRANGE")
+    }
+
+    pub fn zrange_with_scores(&mut self, key: &str, start: int, stop: int) -> [ZMember] fails str {
+        let s = f"{start}"
+        let e = f"{stop}"
+        let v = try self.cmd(&["ZRANGE", key, &s, &e, "WITHSCORES"])
+        return try value_to_zmembers(&v, "ZRANGE WITHSCORES")
+    }
+
+    pub fn zrevrange(&mut self, key: &str, start: int, stop: int) -> [str] fails str {
+        let s = f"{start}"
+        let e = f"{stop}"
+        let v = try self.cmd(&["ZREVRANGE", key, &s, &e])
+        return try value_to_str_list(&v, "ZREVRANGE")
+    }
+
+    pub fn zrevrange_with_scores(
+        &mut self,
+        key: &str,
+        start: int,
+        stop: int,
+    ) -> [ZMember] fails str {
+        let s = f"{start}"
+        let e = f"{stop}"
+        let v = try self.cmd(&["ZREVRANGE", key, &s, &e, "WITHSCORES"])
+        return try value_to_zmembers(&v, "ZREVRANGE WITHSCORES")
+    }
+
+    pub fn zcount(&mut self, key: &str, min: &str, max: &str) -> int fails str {
+        let v = try self.cmd(&["ZCOUNT", key, min, max])
+        return v.as_int() else 0
+    }
+
+    pub fn zrangebyscore(&mut self, key: &str, min: &str, max: &str) -> [str] fails str {
+        let v = try self.cmd(&["ZRANGEBYSCORE", key, min, max])
+        return try value_to_str_list(&v, "ZRANGEBYSCORE")
+    }
+
+    // --- Transactions (MULTI / EXEC / DISCARD / WATCH / UNWATCH) ---
+
+    pub fn multi(&mut self) fails str {
+        let _ = try self.cmd(&["MULTI"])
+    }
+
+    /// Executes queued `MULTI` commands. Returns `none` if the transaction was aborted due to `WATCH`.
+    pub fn exec(&mut self) -> [Value]? fails str {
+        let v = try self.cmd(&["EXEC"])
+        if v.is_null() {
+            return none
+        }
+        let items = v.as_array() else { fail str("expected array or null reply from EXEC") }
+        return items.copy()
+    }
+
+    pub fn discard(&mut self) fails str {
+        let _ = try self.cmd(&["DISCARD"])
+    }
+
+    pub fn watch(&mut self, keys: &[&str]) fails str {
+        if keys.is_empty() { return }
+        let mut args: [&str] = ["WATCH"]
+        for k in keys { args.push(k) }
+        let _ = try self.cmd(&args)
+    }
+
+    pub fn unwatch(&mut self) fails str {
+        let _ = try self.cmd(&["UNWATCH"])
+    }
+
+    // --- Lua Scripting ---
+
+    pub fn eval(&mut self, script: &str, keys: &[&str], args: &[&str]) -> Value fails str {
+        let mut cmd_args: [str] = [str("EVAL"), script.copy(), f"{keys.len()}"]
+        cmd_args.reserve(3 + keys.len() + args.len())
+        for k in keys { cmd_args.push(k.copy()) }
+        for a in args { cmd_args.push(a.copy()) }
+        return try self.cmd_owned(&cmd_args)
+    }
+
+    pub fn script_load(&mut self, script: &str) -> str fails str {
+        let v = try self.cmd(&["SCRIPT", "LOAD", script])
+        return v.as_str() else { fail str("expected SHA1 string reply from SCRIPT LOAD") }
+    }
+
+    pub fn evalsha(&mut self, sha1: &str, keys: &[&str], args: &[&str]) -> Value fails str {
+        let mut cmd_args: [str] = [str("EVALSHA"), sha1.copy(), f"{keys.len()}"]
+        cmd_args.reserve(3 + keys.len() + args.len())
+        for k in keys { cmd_args.push(k.copy()) }
+        for a in args { cmd_args.push(a.copy()) }
+        return try self.cmd_owned(&cmd_args)
+    }
+
+    // --- Redis Streams ---
+
+    pub fn xadd(&mut self, stream: &str, id: &str, fields: &[FieldValue]) -> str fails str {
+        if fields.is_empty() {
+            fail str("XADD requires at least one field-value pair")
+        }
+        let mut args: [str] = [str("XADD"), stream.copy(), id.copy()]
+        args.reserve(3 + fields.len() * 2)
+        for f in fields {
+            args.push(f.field.copy())
+            args.push(f.value.copy())
+        }
+        let v = try self.cmd_owned(&args)
+        return v.as_str() else { fail str("expected stream entry ID from XADD") }
+    }
+
+    pub fn xlen(&mut self, stream: &str) -> int fails str {
+        let v = try self.cmd(&["XLEN", stream])
+        return v.as_int() else 0
+    }
+
+    pub fn xrange(
+        &mut self,
+        stream: &str,
+        start: &str,
+        end: &str,
+        count: int?,
+    ) -> [StreamEntry] fails str {
+        let mut args: [str] = [str("XRANGE"), stream.copy(), start.copy(), end.copy()]
+        if let c = count {
+            args.push(str("COUNT"))
+            args.push(f"{c}")
+        }
+        let v = try self.cmd_owned(&args)
+        return try parse_stream_entries(&v)
+    }
+
+    pub fn xread(
+        &mut self,
+        stream: &str,
+        last_id: &str,
+        count: int?,
+        block_ms: int?,
+    ) -> [StreamEntry] fails str {
+        let mut args: [str] = [str("XREAD")]
+        if let c = count {
+            args.push(str("COUNT"))
+            args.push(f"{c}")
+        }
+        if let b = block_ms {
+            args.push(str("BLOCK"))
+            args.push(f"{b}")
+        }
+        args.push(str("STREAMS"))
+        args.push(stream.copy())
+        args.push(last_id.copy())
+        let v = try self.cmd_owned(&args)
+        if v.is_null() {
+            return []
+        }
+        // RESP2: [[stream_name, [[id, [k, v, ...]], ...]]]
+        // RESP3: {stream_name: [[id, [k, v, ...]], ...]}
+        when &v {
+            Array(streams) {
+                if streams.is_empty() { return [] }
+                let first = streams[0].as_array() else { return [] }
+                if first.len() < 2 { return [] }
+                return try parse_stream_entries(&first[1])
+            }
+            Map(entries) {
+                if entries.is_empty() { return [] }
+                return try parse_stream_entries(&entries[0].value)
+            }
+            _ { fail str("unexpected reply shape from XREAD") }
+        }
+    }
+
+    // --- Cursor Scanning (SCAN / HSCAN / SSCAN / ZSCAN) ---
+
+    pub fn scan(&mut self, cursor: &str, match_pat: str?, count: int?) -> ScanPage fails str {
+        let mut args: [str] = [str("SCAN"), cursor.copy()]
+        append_scan_opts(&mut args, match_pat, count)
+        let v = try self.cmd_owned(&args)
+        let pair = v.as_array() else { fail str("expected 2-element array from SCAN") }
+        if pair.len() < 2 { fail str("truncated SCAN reply") }
+        let next_cur = pair[0].as_str() else str("0")
+        let items = try value_to_str_list(&pair[1], "SCAN")
+        return ScanPage(cursor: next_cur, items: items)
+    }
+
+    pub fn sscan(
+        &mut self,
+        key: &str,
+        cursor: &str,
+        match_pat: str?,
+        count: int?,
+    ) -> ScanPage fails str {
+        let mut args: [str] = [str("SSCAN"), key.copy(), cursor.copy()]
+        append_scan_opts(&mut args, match_pat, count)
+        let v = try self.cmd_owned(&args)
+        let pair = v.as_array() else { fail str("expected 2-element array from SSCAN") }
+        if pair.len() < 2 { fail str("truncated SSCAN reply") }
+        let next_cur = pair[0].as_str() else str("0")
+        let items = try value_to_str_list(&pair[1], "SSCAN")
+        return ScanPage(cursor: next_cur, items: items)
+    }
+
+    pub fn hscan(
+        &mut self,
+        key: &str,
+        cursor: &str,
+        match_pat: str?,
+        count: int?,
+    ) -> HashScanPage fails str {
+        let mut args: [str] = [str("HSCAN"), key.copy(), cursor.copy()]
+        append_scan_opts(&mut args, match_pat, count)
+        let v = try self.cmd_owned(&args)
+        let pair = v.as_array() else { fail str("expected 2-element array from HSCAN") }
+        if pair.len() < 2 { fail str("truncated HSCAN reply") }
+        let next_cur = pair[0].as_str() else str("0")
+        let fields = try value_to_str_map(&pair[1], "HSCAN")
+        return HashScanPage(cursor: next_cur, fields: fields)
+    }
+
+    pub fn zscan(
+        &mut self,
+        key: &str,
+        cursor: &str,
+        match_pat: str?,
+        count: int?,
+    ) -> ZScanPage fails str {
+        let mut args: [str] = [str("ZSCAN"), key.copy(), cursor.copy()]
+        append_scan_opts(&mut args, match_pat, count)
+        let v = try self.cmd_owned(&args)
+        let pair = v.as_array() else { fail str("expected 2-element array from ZSCAN") }
+        if pair.len() < 2 { fail str("truncated ZSCAN reply") }
+        let next_cur = pair[0].as_str() else str("0")
+        let members = try value_to_zmembers(&pair[1], "ZSCAN")
+        return ZScanPage(cursor: next_cur, members: members)
+    }
+
+    // --- Pub/Sub & Pattern Pub/Sub ---
 
     pub fn publish(&mut self, channel: &str, message: &str) -> int fails str {
         let v = try self.cmd(&["PUBLISH", channel, message])
@@ -408,7 +853,7 @@ pub struct Client {
         let mut args: [&str] = ["SUBSCRIBE"]
         for ch in channels { args.push(ch) }
         let wire = encode_command(&args)
-        try self.io.write_all(&wire, self.timeout_ms)
+        try self.send_raw(&wire)
         let mut i = 0usize
         while i < channels.len() {
             let _ = try check_error(try self.read_value())
@@ -421,7 +866,7 @@ pub struct Client {
         let mut args: [&str] = ["UNSUBSCRIBE"]
         for ch in channels { args.push(ch) }
         let wire = encode_command(&args)
-        try self.io.write_all(&wire, self.timeout_ms)
+        try self.send_raw(&wire)
         let count = channels.is_empty() ? 1usize : channels.len()
         let mut i = 0usize
         while i < count {
@@ -430,7 +875,35 @@ pub struct Client {
         }
     }
 
-    /// Blocks until the next published message arrives on a subscribed connection.
+    /// Subscribes to glob channel patterns (`PSUBSCRIBE`) and reads confirmations.
+    pub fn psubscribe(&mut self, patterns: &[&str]) fails str {
+        if patterns.is_empty() { return }
+        let mut args: [&str] = ["PSUBSCRIBE"]
+        for pat in patterns { args.push(pat) }
+        let wire = encode_command(&args)
+        try self.send_raw(&wire)
+        let mut i = 0usize
+        while i < patterns.len() {
+            let _ = try check_error(try self.read_value())
+            i += 1
+        }
+    }
+
+    /// Unsubscribes from glob channel patterns (`PUNSUBSCRIBE`).
+    pub fn punsubscribe(&mut self, patterns: &[&str]) fails str {
+        let mut args: [&str] = ["PUNSUBSCRIBE"]
+        for pat in patterns { args.push(pat) }
+        let wire = encode_command(&args)
+        try self.send_raw(&wire)
+        let count = patterns.is_empty() ? 1usize : patterns.len()
+        let mut i = 0usize
+        while i < count {
+            let _ = try check_error(try self.read_value())
+            i += 1
+        }
+    }
+
+    /// Blocks until the next published message arrives on a subscribed (`SUBSCRIBE` or `PSUBSCRIBE`) connection.
     pub fn next_message(&mut self) -> PubSubMessage fails str {
         while true {
             let val = try check_error(try self.read_value())
@@ -440,7 +913,13 @@ pub struct Client {
                     if kind == "message" {
                         let ch = items[1].as_str() else ""
                         let body = items[2].as_str() else ""
-                        return PubSubMessage(channel: ch, payload: body)
+                        return PubSubMessage(pattern: none, channel: ch, payload: body)
+                    }
+                    if kind == "pmessage" && items.len() >= 4 {
+                        let pat = items[1].as_str() else ""
+                        let ch = items[2].as_str() else ""
+                        let body = items[3].as_str() else ""
+                        return PubSubMessage(pattern: pat, channel: ch, payload: body)
                     }
                 }
             }
@@ -448,6 +927,13 @@ pub struct Client {
     }
 
     // --- Streaming RESP2 / RESP3 Reader ---
+
+    fn send_raw(&mut self, data: &[u8]) fails str {
+        self.io.write_all(data, self.timeout_ms) else err {
+            self.is_broken = true
+            fail err
+        }
+    }
 
     fn read_value(&mut self) -> Value fails str {
         let line = try self.read_crlf_line()
@@ -477,6 +963,9 @@ pub struct Client {
             let f = rest_str.parse_float() else { fail f"invalid RESP double '{rest_str}'" }
             return Value.Double(f)
         }
+        if prefix == '(' {
+            return Value.BigNumber(rest_str)
+        }
         if prefix == '$' {
             let len = rest_str.parse_int() else { fail f"invalid RESP bulk length '{rest_str}'" }
             if len < 0 {
@@ -489,7 +978,44 @@ pub struct Client {
             }
             return Value.Bulk(data)
         }
-        if prefix == '*' || prefix == '~' || prefix == '>' {
+        if prefix == '!' {
+            let len = rest_str.parse_int() else {
+                fail f"invalid RESP3 blob error length '{rest_str}'"
+            }
+            if len < 0 { return Value.Null }
+            let data = try self.read_exact(len as usize)
+            let crlf = try self.read_exact(2)
+            if crlf[0] != '\r' || crlf[1] != '\n' {
+                fail str("RESP3 blob error missing trailing CRLF")
+            }
+            let msg = (data.text() else "").copy()
+            return Value.BlobError(msg)
+        }
+        if prefix == '=' {
+            let len = rest_str.parse_int() else {
+                fail f"invalid RESP3 verbatim length '{rest_str}'"
+            }
+            if len < 0 { return Value.Null }
+            let raw = try self.read_exact(len as usize)
+            let crlf = try self.read_exact(2)
+            if crlf[0] != '\r' || crlf[1] != '\n' {
+                fail str("RESP3 verbatim string missing trailing CRLF")
+            }
+            if raw.len() < 4 || raw[3] != ':' {
+                fail str("RESP3 verbatim string missing 3-byte format prefix and ':'")
+            }
+            let fmt_bytes: [u8] = [raw[0], raw[1], raw[2]]
+            let fmt = (fmt_bytes.text() else "").copy()
+            let mut body: [u8] = []
+            body.reserve(raw.len() - 4)
+            let mut i = 4usize
+            while i < raw.len() {
+                body.push(raw[i])
+                i += 1
+            }
+            return Value.VerbatimString(format: fmt, data: body)
+        }
+        if prefix == '*' || prefix == '~' {
             let count = rest_str.parse_int() else { fail f"invalid RESP array length '{rest_str}'" }
             if count < 0 {
                 return Value.Null
@@ -502,6 +1028,20 @@ pub struct Client {
                 i += 1
             }
             return Value.Array(items)
+        }
+        if prefix == '>' {
+            let count = rest_str.parse_int() else { fail f"invalid RESP3 push length '{rest_str}'" }
+            if count < 0 {
+                return Value.Null
+            }
+            let mut items: [Value] = []
+            items.reserve(count as usize)
+            let mut i = 0
+            while i < count {
+                items.push(try self.read_value())
+                i += 1
+            }
+            return Value.Push(items)
         }
         if prefix == '%' {
             let count = rest_str.parse_int() else { fail f"invalid RESP map length '{rest_str}'" }
@@ -533,8 +1073,12 @@ pub struct Client {
                 self.pos = 0
             }
         }
-        let got = try self.io.read(&mut self.buf, 16384, self.timeout_ms)
+        let got = self.io.read(&mut self.buf, 16384, self.timeout_ms) else err {
+            self.is_broken = true
+            fail err
+        }
         if got == 0 {
+            self.is_broken = true
             fail str("Redis server closed connection")
         }
     }
@@ -579,9 +1123,98 @@ pub struct Client {
 fn check_error(val: Value) -> Value fails str {
     when &val {
         Error(msg) { fail f"redis error: {msg}" }
+        BlobError(msg) { fail f"redis error: {msg}" }
         _ {}
     }
     return val
+}
+
+fn value_to_str_list(v: &Value, op: &str) -> [str] fails str {
+    let items = v.as_array() else { fail f"expected array reply from {op}" }
+    let mut out: [str] = []
+    out.reserve(items.len())
+    for item in items {
+        if let text = item.as_str() {
+            out.push(text)
+        }
+    }
+    return out
+}
+
+fn value_to_str_map(v: &Value, op: &str) -> [str: str] fails str {
+    let mut out: [str: str] = [:]
+    when v {
+        Array(items) {
+            let mut i = 0usize
+            while i + 1 < items.len() {
+                let k = items[i].as_str() else ""
+                let val = items[i + 1].as_str() else ""
+                out[k] = val
+                i += 2
+            }
+        }
+        Map(entries) {
+            for entry in entries {
+                let k = entry.key.as_str() else ""
+                let val = entry.value.as_str() else ""
+                out[k] = val
+            }
+        }
+        _ { fail f"unexpected reply type for {op}" }
+    }
+    return out
+}
+
+fn value_to_zmembers(v: &Value, op: &str) -> [ZMember] fails str {
+    let items = v.as_array() else { fail f"expected array reply from {op}" }
+    let mut out: [ZMember] = []
+    // Handle both RESP2 flat [member, score, ...] and RESP3 nested [[member, score], ...]
+    if !items.is_empty() && items[0].as_array().is_some() {
+        out.reserve(items.len())
+        for pair_val in items {
+            if let pair = pair_val.as_array() {
+                if pair.len() >= 2 {
+                    let member = pair[0].as_str() else ""
+                    let score = pair[1].as_float() else 0.0
+                    out.push(ZMember(member: member, score: score))
+                }
+            }
+        }
+        return out
+    }
+    let mut i = 0usize
+    while i + 1 < items.len() {
+        let member = items[i].as_str() else ""
+        let score = items[i + 1].as_float() else 0.0
+        out.push(ZMember(member: member, score: score))
+        i += 2
+    }
+    return out
+}
+
+fn parse_stream_entries(v: &Value) -> [StreamEntry] fails str {
+    let items = v.as_array() else { fail str("expected stream entries array") }
+    let mut out: [StreamEntry] = []
+    out.reserve(items.len())
+    for item in items {
+        let pair = item.as_array() else { continue }
+        if pair.len() < 2 { continue }
+        let id = pair[0].as_str() else ""
+        let fields = try value_to_str_map(&pair[1], "stream entry")
+        out.push(StreamEntry(id: id, fields: fields))
+    }
+    return out
+}
+
+fn append_scan_opts(args: &mut [str], match_pat: str?, count: int?) {
+    if let pat = match_pat {
+        args.push(str("MATCH"))
+        args.push(pat)
+    }
+    if let c = count {
+        args.push(str("COUNT"))
+        args.push(f"{c}")
+    }
 }
 
 fn bytes_tail_text(data: &[u8], start: usize) -> str fails str {
@@ -594,4 +1227,146 @@ fn bytes_tail_text(data: &[u8], start: usize) -> str fails str {
     }
     let t = sub.text() else { fail str("RESP header line is not valid UTF-8") }
     return t.copy()
+}
+
+// --- Connection Pool ---
+
+struct PoolInner {
+    idle: [Client]
+    active: usize
+    total_created: int
+    max_idle: usize
+    max_open: usize
+    acquire_timeout_ms: int
+    closed: bool
+}
+
+enum AcquireStep {
+    Reuse(Client)
+    Create
+    Wait
+    Closed
+}
+
+/// Task-safe bounded Redis connection pool.
+pub struct Pool {
+    config: Config
+    inner: Mutex[PoolInner]
+
+    pub fn new(config: Config, max_idle: int, max_open: int) -> Pool {
+        let mi = max_idle.max(0) as usize
+        let mo = max_open > 0 ? max_open as usize : 0usize
+        return Pool(
+            config: config,
+            inner: sync.mutex(PoolInner(
+                idle: [],
+                active: 0,
+                total_created: 0,
+                max_idle: mi,
+                max_open: mo,
+                acquire_timeout_ms: 10000,
+                closed: false,
+            )),
+        )
+    }
+
+    pub fn from_url(url: &str, max_idle: int, max_open: int) -> Pool fails str {
+        let cfg = try Config.parse_url(url)
+        return Pool.new(cfg, max_idle, max_open)
+    }
+
+    pub fn with_acquire_timeout(self, ms: int) -> Pool {
+        self.inner.update(|p| { p.acquire_timeout_ms = ms })
+        return self
+    }
+
+    pub fn share(&self) -> Pool {
+        return Pool(config: self.config.copy(), inner: self.inner.share())
+    }
+
+    pub fn acquire(&self) -> Client fails str {
+        let start_ns = clock.monotonic_ns()
+        let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
+
+        while true {
+            let step = self.inner.with_lock(|p| {
+                if p.closed { return AcquireStep.Closed }
+                if p.max_open > 0 && p.active >= p.max_open {
+                    return AcquireStep.Wait
+                }
+                p.active += 1
+                if let conn = p.idle.pop() {
+                    return AcquireStep.Reuse(conn)
+                }
+                return AcquireStep.Create
+            })
+
+            when step {
+                Closed { fail str("Redis connection pool is closed") }
+                Wait {
+                    if timeout_ms >= 0 &&
+                        (clock.monotonic_ns() - start_ns) >= timeout_ms * 1000000
+                    {
+                        fail str("Redis connection pool acquire timed out")
+                    }
+                    sync.sleep_ms(5)
+                }
+                Reuse(conn) { return conn }
+                Create {
+                    let conn = Client.connect_config(&self.config) else err {
+                        self.inner.update(|p| {
+                            if p.active > 0 { p.active -= 1 }
+                        })
+                        fail err
+                    }
+                    self.inner.update(|p| { p.total_created += 1 })
+                    return conn
+                }
+            }
+        }
+    }
+
+    pub fn release(&self, conn: Client) {
+        if conn.is_closed() {
+            conn.close()
+            self.inner.update(|p| {
+                if p.active > 0 { p.active -= 1 }
+            })
+            return
+        }
+        self.inner.update_with(conn, |p, c| {
+            if p.active > 0 { p.active -= 1 }
+            if !p.closed && p.idle.len() < p.max_idle {
+                p.idle.push(c)
+            } else {
+                c.close()
+            }
+        })
+    }
+
+    pub fn close_all(&self) {
+        self.inner.update(|p| {
+            p.closed = true
+            while true {
+                let c = p.idle.pop() else { break }
+                c.close()
+            }
+        })
+    }
+
+    pub fn idle_count(&self) -> usize {
+        return self.inner.with_lock(|p| p.idle.len())
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        return self.inner.with_lock(
+            |p| PoolStats(
+                active: p.active,
+                idle: p.idle.len(),
+                total_created: p.total_created,
+                max_open: p.max_open,
+                max_idle: p.max_idle,
+            ),
+        )
+    }
 }

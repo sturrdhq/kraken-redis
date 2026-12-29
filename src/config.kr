@@ -1,3 +1,5 @@
+import { percent_decode } from "std/http"
+
 /// Connection settings for a Redis / Valkey client.
 pub struct Config {
     pub host: str
@@ -6,6 +8,9 @@ pub struct Config {
     pub password: str?
     pub db: int
     pub use_tls: bool
+    pub ca_pem: str?
+    pub resp3: bool
+    pub client_name: str?
     pub timeout_ms: int
 
     pub fn new(host: &str, port: u16) -> Config {
@@ -16,6 +21,9 @@ pub struct Config {
             password: none,
             db: 0,
             use_tls: false,
+            ca_pem: none,
+            resp3: false,
+            client_name: none,
             timeout_ms: 10000,
         )
     }
@@ -45,13 +53,34 @@ pub struct Config {
         return next
     }
 
+    /// Configures a custom PEM-encoded CA or server certificate for TLS connections.
+    pub fn with_ca_pem(self, pem: &str) -> Config {
+        let mut next = self
+        next.ca_pem = pem.copy()
+        return next
+    }
+
+    /// Enables RESP3 negotiation via `HELLO 3` on connect.
+    pub fn with_resp3(self, enabled: bool) -> Config {
+        let mut next = self
+        next.resp3 = enabled
+        return next
+    }
+
+    /// Sends `CLIENT SETNAME <name>` after connecting.
+    pub fn with_client_name(self, name: &str) -> Config {
+        let mut next = self
+        next.client_name = name.copy()
+        return next
+    }
+
     pub fn with_timeout(self, ms: int) -> Config {
         let mut next = self
         next.timeout_ms = ms
         return next
     }
 
-    /// Parses `redis://[user:pass@]host[:port][/db]` or `rediss://...` (TLS).
+    /// Parses `redis://[user:pass@]host[:port][/db][?protocol=3&client_name=...]` or `rediss://...` (TLS).
     pub fn parse_url(url: &str) -> Config fails str {
         let s = url.trim()
         let mut use_tls = false
@@ -65,23 +94,30 @@ pub struct Config {
             fail f"invalid Redis URL '{url}' (expected redis:// or rediss://)"
         }
 
+        let mut query: &str = ""
+        let mut before_q = rest
+        if let qpos = rest.find("?") {
+            before_q = rest.slice(0, qpos) else ""
+            query = rest.slice(qpos + 1, rest.len()) else ""
+        }
+
         let mut username: str? = none
         let mut password: str? = none
-        let mut host_and_path = rest
-        if let at = rest.find("@") {
-            let auth = rest.slice(0, at) else ""
-            host_and_path = rest.slice(at + 1, rest.len()) else ""
+        let mut host_and_path = before_q
+        if let at = before_q.find("@") {
+            let auth = before_q.slice(0, at) else ""
+            host_and_path = before_q.slice(at + 1, before_q.len()) else ""
             if let colon = auth.find(":") {
                 let u = auth.slice(0, colon) else ""
                 let p = auth.slice(colon + 1, auth.len()) else ""
                 if !u.is_empty() {
-                    username = u.copy()
+                    username = percent_decode(u) else u.copy()
                 }
                 if !p.is_empty() {
-                    password = p.copy()
+                    password = percent_decode(p) else p.copy()
                 }
             } else if !auth.is_empty() {
-                password = auth.copy()
+                password = percent_decode(auth) else auth.copy()
             }
         }
 
@@ -114,6 +150,32 @@ pub struct Config {
             fail f"missing host in Redis URL '{url}'"
         }
 
+        let mut resp3 = false
+        let mut client_name: str? = none
+        let mut timeout_ms = 10000
+        if !query.is_empty() {
+            for pair in query.split("&") {
+                if pair.is_empty() { continue }
+                let eq = pair.find("=") else { continue }
+                let k = (pair.slice(0, eq) else "").to_lower()
+                let v = pair.slice(eq + 1, pair.len()) else ""
+                if k == "protocol" || k == "resp" {
+                    if v == "3" {
+                        resp3 = true
+                    } else if v == "2" {
+                        resp3 = false
+                    } else {
+                        fail f"unsupported RESP protocol version '{v}'"
+                    }
+                } else if k == "client_name" {
+                    client_name = percent_decode(v) else v.copy()
+                } else if k == "timeout_ms" {
+                    let ms = v.parse_int() else { fail f"invalid timeout_ms '{v}'" }
+                    if ms > 0 { timeout_ms = ms }
+                }
+            }
+        }
+
         return Config(
             host: host.copy(),
             port: port,
@@ -121,7 +183,10 @@ pub struct Config {
             password: password,
             db: db,
             use_tls: use_tls,
-            timeout_ms: 10000,
+            ca_pem: none,
+            resp3: resp3,
+            client_name: client_name,
+            timeout_ms: timeout_ms,
         )
     }
 }

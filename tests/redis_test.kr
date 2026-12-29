@@ -1,5 +1,5 @@
 import "redis"
-import { Client, Config, Pipeline, Value } from "redis"
+import { Client, Config, Pipeline, Pool, Value } from "redis"
 import "std/net"
 import "std/sync"
 
@@ -69,208 +69,33 @@ fn arg_text(args: &[[u8]], idx: usize) -> str {
     return (args[idx].text() else "").copy()
 }
 
-fn run_mock_redis(listener: net.TcpListener) {
-    let mut stream = listener.accept(5000) else _ { return }
-    let mut buf: [u8] = []
-    let mut pos = 0usize
-    let mut kv: [str: [u8]] = [:]
-    let mut hashes: [str: [str: str]] = [:]
-    let mut lists: [str: [str]] = [:]
-    let mut sets: [str: [str]] = [:]
-
-    while true {
-        let args = read_mock_cmd(&mut stream, &mut buf, &mut pos) else { return }
-        if args.is_empty() { return }
-        let cmd = arg_text(&args, 0).to_upper()
-
-        if cmd == "AUTH" {
-            let pass = arg_text(&args, args.len() - 1)
-            if pass == "secret" {
-                stream.write_str("+OK\r\n", 5000) else _ { return }
-            } else {
-                stream.write_str("-WRONGPASS invalid password\r\n", 5000) else _ { return }
-            }
-        } else if cmd == "SELECT" {
-            stream.write_str("+OK\r\n", 5000) else _ { return }
-        } else if cmd == "PING" {
-            stream.write_str("+PONG\r\n", 5000) else _ { return }
-        } else if cmd == "SET" {
-            let k = arg_text(&args, 1)
-            let mut is_nx = false
-            for idx in 3..args.len() {
-                if arg_text(&args, idx).to_upper() == "NX" { is_nx = true }
-            }
-            if is_nx && kv.contains(&k) {
-                stream.write_str("$-1\r\n", 5000) else _ { return }
-            } else {
-                kv[k] = args[2].copy()
-                stream.write_str("+OK\r\n", 5000) else _ { return }
-            }
-        } else if cmd == "GET" {
-            let k = arg_text(&args, 1)
-            if let v = kv.get(&k) {
-                let wire = bulk_bytes(v)
-                stream.write_all(&wire, 5000) else _ { return }
-            } else {
-                stream.write_str("$-1\r\n", 5000) else _ { return }
-            }
-        } else if cmd == "MGET" {
-            let mut out: [u8] = []
-            redis.push_str_bytes(&mut out, &f"*{args.len() - 1}\r\n")
-            for idx in 1..args.len() {
-                let k = arg_text(&args, idx)
-                if let v = kv.get(&k) {
-                    let b = bulk_bytes(v)
-                    for byte in &b { out.push(byte) }
-                } else {
-                    redis.push_str_bytes(&mut out, "$-1\r\n")
-                }
-            }
-            stream.write_all(&out, 5000) else _ { return }
-        } else if cmd == "EXISTS" {
-            let k = arg_text(&args, 1)
-            let n = kv.contains(&k) ? 1 : 0
-            stream.write_str(&f":{n}\r\n", 5000) else _ { return }
-        } else if cmd == "EXPIRE" {
-            stream.write_str(":1\r\n", 5000) else _ { return }
-        } else if cmd == "TTL" {
-            stream.write_str(":60\r\n", 5000) else _ { return }
-        } else if cmd == "INCR" || cmd == "INCRBY" || cmd == "DECR" {
-            let k = arg_text(&args, 1)
-            let cur = if let raw = kv.get(&k) {
-                (raw.text() else "0").parse_int() else 0
-            } else {
-                0
-            }
-            let delta = if cmd == "INCR" {
-                1
-            } else if cmd == "DECR" {
-                -1
-            } else {
-                arg_text(&args, 2).parse_int() else 0
-            }
-            let next = cur + delta
-            let mut nb: [u8] = []
-            redis.push_str_bytes(&mut nb, &f"{next}")
-            kv[k] = nb
-            stream.write_str(&f":{next}\r\n", 5000) else _ { return }
-        } else if cmd == "DEL" {
-            let mut removed = 0
-            for idx in 1..args.len() {
-                if kv.remove(&arg_text(&args, idx)).is_some() { removed += 1 }
-            }
-            stream.write_str(&f":{removed}\r\n", 5000) else _ { return }
-        } else if cmd == "HSET" {
-            let k = arg_text(&args, 1)
-            let mut h = hashes.get(&k).copy() else [:]
-            h[arg_text(&args, 2)] = arg_text(&args, 3)
-            hashes[k] = h
-            stream.write_str(":1\r\n", 5000) else _ { return }
-        } else if cmd == "HGET" {
-            let k = arg_text(&args, 1)
-            let f = arg_text(&args, 2)
-            let h = hashes.get(&k).copy() else [:]
-            if let v = h.get(&f) {
-                stream.write_str(&bulk(v), 5000) else _ { return }
-            } else {
-                stream.write_str("$-1\r\n", 5000) else _ { return }
-            }
-        } else if cmd == "HDEL" {
-            let k = arg_text(&args, 1)
-            let mut h = hashes.get(&k).copy() else [:]
-            let n = h.remove(&arg_text(&args, 2)).is_some() ? 1 : 0
-            hashes[k] = h
-            stream.write_str(&f":{n}\r\n", 5000) else _ { return }
-        } else if cmd == "HGETALL" {
-            let h = hashes.get(&arg_text(&args, 1)).copy() else [:]
-            let mut reply = f"%{h.len()}\r\n" // RESP3 map reply!
-            for k, v in &h {
-                reply.push_str(&bulk(k))
-                reply.push_str(&bulk(v))
-            }
-            stream.write_str(&reply, 5000) else _ { return }
-        } else if cmd == "RPUSH" || cmd == "LPUSH" {
-            let k = arg_text(&args, 1)
-            let mut l = lists.get(&k).copy() else []
-            if cmd == "RPUSH" {
-                l.push(arg_text(&args, 2))
-            } else {
-                l.insert(0, arg_text(&args, 2))
-            }
-            let len = l.len()
-            lists[k] = l
-            stream.write_str(&f":{len}\r\n", 5000) else _ { return }
-        } else if cmd == "LPOP" || cmd == "RPOP" {
-            let k = arg_text(&args, 1)
-            let mut l = lists.get(&k).copy() else []
-            if l.is_empty() {
-                stream.write_str("$-1\r\n", 5000) else _ { return }
-            } else {
-                let item = cmd == "LPOP" ? (l.remove(0) else str("")) : (l.pop() else str(""))
-                lists[k] = l
-                stream.write_str(&bulk(&item), 5000) else _ { return }
-            }
-        } else if cmd == "LLEN" {
-            let l = lists.get(&arg_text(&args, 1)).copy() else []
-            stream.write_str(&f":{l.len()}\r\n", 5000) else _ { return }
-        } else if cmd == "LRANGE" {
-            let l = lists.get(&arg_text(&args, 1)).copy() else []
-            let mut reply = f"*{l.len()}\r\n"
-            for item in &l { reply.push_str(&bulk(item)) }
-            stream.write_str(&reply, 5000) else _ { return }
-        } else if cmd == "SADD" {
-            let k = arg_text(&args, 1)
-            let m = arg_text(&args, 2)
-            let mut s = sets.get(&k).copy() else []
-            if !s.contains(&m) { s.push(m) }
-            sets[k] = s
-            stream.write_str(":1\r\n", 5000) else _ { return }
-        } else if cmd == "SISMEMBER" {
-            let s = sets.get(&arg_text(&args, 1)).copy() else []
-            let has = s.contains(&arg_text(&args, 2)) ? 1 : 0
-            stream.write_str(&f":{has}\r\n", 5000) else _ { return }
-        } else if cmd == "SREM" {
-            let k = arg_text(&args, 1)
-            let m = arg_text(&args, 2)
-            let mut s = sets.get(&k).copy() else []
-            let before = s.len()
-            s.retain(|x| x != &m)
-            let removed = before - s.len()
-            sets[k] = s
-            stream.write_str(&f":{removed}\r\n", 5000) else _ { return }
-        } else if cmd == "SMEMBERS" {
-            let s = sets.get(&arg_text(&args, 1)).copy() else []
-            let mut reply = f"~{s.len()}\r\n" // RESP3 set reply!
-            for item in &s { reply.push_str(&bulk(item)) }
-            stream.write_str(&reply, 5000) else _ { return }
-        } else if cmd == "PUBLISH" {
-            stream.write_str(":2\r\n", 5000) else _ { return }
-        } else if cmd == "SUBSCRIBE" {
-            let ch = arg_text(&args, 1)
-            let ack = f"*3\r\n$9\r\nsubscribe\r\n{bulk(&ch)}:1\r\n"
-            let push = f"*3\r\n$7\r\nmessage\r\n{bulk(&ch)}{bulk("hello pubsub")}"
-            stream.write_str(&f"{ack}{push}", 5000) else _ { return }
-        } else if cmd == "UNSUBSCRIBE" {
-            let ch = arg_text(&args, 1)
-            let ack = f"*3\r\n$11\r\nunsubscribe\r\n{bulk(&ch)}:0\r\n"
-            stream.write_str(&ack, 5000) else _ { return }
-        } else if cmd == "RESP3DEMO" {
-            // Returns nested RESP3 array with double, bools, null, negative int, empty bulk
-            let r = "*6\r\n,3.14159\r\n#t\r\n#f\r\n_\r\n:-999\r\n$0\r\n\r\n"
-            stream.write_str(r, 5000) else _ { return }
-        } else {
-            stream.write_str("-ERR unknown command\r\n", 5000) else _ { return }
-        }
+fn spawn_single_mock(handler: fn(net.TcpStream)) -> u16 {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else {
+        assert(false)
+        return 0u16
     }
+    let port = listener.port()
+    sync.spawn(|| {
+        let stream = listener.accept(5000) else _ { return }
+        handler(stream)
+    })
+    return port
 }
 
-test "URL parsing handles auth, port, db, TLS scheme, and invalid URLs" {
-    let c1 = Config.parse_url("redis://ada:secret@127.0.0.1:6380/3") else err {
+// =========================================================================
+// Unit & Protocol Tests
+// =========================================================================
+
+test "URL parser decodes auth, percent-encoding, port, db, TLS, and RESP3 options" {
+    let c1 = Config.parse_url(
+        "redis://ada:p%40ss@127.0.0.1:6380/3?protocol=3&client_name=api%20srv&timeout_ms=2500",
+    ) else err {
         assert(false, f"parse_url failed: {err}")
         return
     }
     assert(c1.host == "127.0.0.1" && c1.port == 6380u16 && c1.db == 3 && !c1.use_tls)
-    assert((c1.username else "") == "ada" && (c1.password else "") == "secret")
+    assert((c1.username else "") == "ada" && (c1.password else "") == "p@ss")
+    assert(c1.resp3 && (c1.client_name else "") == "api srv" && c1.timeout_ms == 2500)
 
     let c2 = Config.parse_url("rediss://:pass@cache.example.com") else _ {
         assert(false)
@@ -280,37 +105,86 @@ test "URL parsing handles auth, port, db, TLS scheme, and invalid URLs" {
         c2.use_tls &&
             c2.port == 6379u16 &&
             c2.username.is_none() &&
-            (c2.password else "") == "pass",
+            (c2.password else "") == "pass" &&
+            !c2.resp3,
     )
-
-    let bad = Config.parse_url("http://localhost:6379") else _ { Config.new("", 1u16) }
-    assert(bad.host.is_empty())
 }
 
-test "RESP command encoding handles binary payloads with null bytes and CRLF" {
+test "URL parser rejects invalid schemes, ports, negative DB, missing host, and bad RESP version" {
+    let bad = [
+        "http://localhost:6379", "redis://localhost:0/0", "redis://localhost:70000/0",
+        "redis://localhost/-1", "redis:///0", "redis://localhost:6379/0?protocol=4",
+    ]
+    for u in &bad {
+        let mut rejected = false
+        let _ = Config.parse_url(u) else _ {
+            rejected = true
+            Config.new("", 1u16)
+        }
+        assert(rejected, f"expected '{u}' to fail")
+    }
+}
+
+test "Config builders configure auth, db, TLS, CA PEM, RESP3, client_name, and timeout" {
+    let cfg = Config
+        .new("cache.local", 6381u16)
+        .with_auth("svc", "pw")
+        .with_db(4)
+        .with_tls(true)
+        .with_ca_pem("-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----")
+        .with_resp3(true)
+        .with_client_name("worker")
+        .with_timeout(1234)
+    assert(
+        cfg.host == "cache.local" && cfg.port == 6381u16 && cfg.db == 4 && cfg.use_tls && cfg.resp3,
+    )
+    assert((cfg.username else "") == "svc" && (cfg.password else "") == "pw")
+    assert((cfg.ca_pem else "").contains("BEGIN CERTIFICATE"))
+    assert((cfg.client_name else "") == "worker" && cfg.timeout_ms == 1234)
+}
+
+test "RESP command encoders handle text, owned args, binary payloads, NUL bytes, and CRLF" {
     let wire = redis.encode_command(&["SET", "greeting", "hi\r\nthere"])
     assert((wire.text() else "") == "*3\r\n$3\r\nSET\r\n$8\r\ngreeting\r\n$9\r\nhi\r\nthere\r\n")
 
+    let owned = redis.encode_command_owned(&[str("GET"), str("café 🦀")])
+    assert(owned.len() > 20)
+
     let raw_args: [[u8]] = [[83u8, 69u8, 84u8], [107u8], [0u8, 13u8, 10u8, 255u8]]
     let bin_wire = redis.encode_command_bytes(&raw_args)
-    assert(bin_wire.len() > 20)
+    assert(bin_wire.len() == 30)
 }
 
-test "streaming RESP reader handles 1-byte fragmented TCP delivery and RESP3 types" {
-    let listener = net.TcpListener.bind("127.0.0.1", 0) else {
-        assert(false)
-        return
-    }
-    let port = listener.port()
+test "Value accessors decode Simple, Bulk, VerbatimString, BigNumber, Int, Double, Bool, Error, Push, Map" {
+    assert(Value.Simple(str("OK")).is_ok())
+    assert(!Value.Simple(str("PONG")).is_ok())
+    assert(Value.Null.is_null())
+    assert(Value.Error(str("ERR bad")).is_error())
+    assert(Value.BlobError(str("SYNTAX bad")).is_error())
+    assert((Value.Int(42).as_int() else 0) == 42)
+    assert((Value.Int(42).as_float() else 0.0) == 42.0)
+    assert((Value.Double(2.5).as_float() else 0.0) == 2.5)
+    assert(
+        (Value.BigNumber(str("3492890328409238509324850943850943825024385")).as_str() else "") ==
+            "3492890328409238509324850943850943825024385",
+    )
+    assert(
+        (Value.VerbatimString(format: str("txt"), data: [104u8, 105u8]).as_str() else "") == "hi",
+    )
+    assert(Value.Bool(true).as_bool() else false)
+    assert(Value.Push([Value.Simple(str("message"))]).as_array().is_some())
+    assert(Value.Map([]).as_map().is_some())
+}
 
-    let srv = sync.spawn(|| {
-        let mut s = listener.accept(5000) else _ { return }
+test "streaming RESP3 reader handles 1-byte fragmentation and all RESP3 frame types" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
         let mut buf: [u8] = []
         let mut pos = 0usize
         let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
 
-        // Drip a nested RESP3 reply 1 byte at a time across separate TCP writes
-        let payload = "*6\r\n,3.14159\r\n#t\r\n#f\r\n_\r\n:-999\r\n$0\r\n\r\n"
+        // 10-element array covering Double, Bool(t/f), Null, Int, BigNumber, VerbatimString, Push, Map, Set
+        let payload = "*10\r\n,3.14159\r\n#t\r\n#f\r\n_\r\n:-999\r\n(123456789012345678901234567890\r\n=15\r\ntxt:Some string\r\n>2\r\n+invalidate\r\n$2\r\nk1\r\n%1\r\n$1\r\na\r\n:7\r\n~2\r\n$1\r\nx\r\n$1\r\ny\r\n"
         for b in payload.bytes() {
             s.write_all(&[b], 5000) else _ { return }
         }
@@ -320,113 +194,1300 @@ test "streaming RESP reader handles 1-byte fragmented TCP delivery and RESP3 typ
         assert(false, f"connect failed: {err}")
         return
     }
-    let val = client.cmd(&["RESP3DEMO"]) else err {
-        assert(false, f"RESP3DEMO failed: {err}")
+    let val = client.cmd(&["RESP3ALL"]) else err {
+        assert(false, f"RESP3ALL failed: {err}")
         return
     }
     let arr = val.as_array() else {
         assert(false)
         return
     }
-    assert(arr.len() == 6)
-    when &arr[0] {
-        Double(f) { assert(f > 3.14 && f < 3.15) }
-        _ { assert(false, "expected Double") }
-    }
+    assert(arr.len() == 10)
+    let f = arr[0].as_float() else 0.0
+    assert(f > 3.14 && f < 3.15)
     assert(arr[1].as_bool() else false)
     assert(!(arr[2].as_bool() else true))
     assert(arr[3].is_null())
     assert((arr[4].as_int() else 0) == -999)
-    assert(!arr[5].is_null() && (arr[5].as_str() else "x") == "")
-
-    srv.wait()
+    assert((arr[5].as_str() else "") == "123456789012345678901234567890")
+    when &arr[6] {
+        VerbatimString(fmt, _) { assert(fmt == "txt") }
+        _ { assert(false, "expected VerbatimString") }
+    }
+    assert((arr[6].as_str() else "") == "Some string")
+    when &arr[7] {
+        Push(items) { assert(items.len() == 2 && (items[0].as_str() else "") == "invalidate") }
+        _ { assert(false, "expected Push") }
+    }
+    let m = arr[8].as_map() else {
+        assert(false)
+        return
+    }
+    assert(m.len() == 1 && (m[0].key.as_str() else "") == "a" && (m[0].value.as_int() else 0) == 7)
+    let set_items = arr[9].as_array() else {
+        assert(false)
+        return
+    }
+    assert(set_items.len() == 2)
 }
 
-test "end-to-end Redis commands, binary values, errors, pipelining, and Pub/Sub" {
+test "RESP3 BlobError fails direct cmd() and is preserved as Value.BlobError in pipeline" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        s.write_str("!21\r\nSYNTAX invalid syntax\r\n", 5000) else _ { return }
+
+        let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        s.write_str("+OK\r\n!11\r\nERR problem\r\n", 5000) else _ { return }
+    })
+
+    let mut client = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let mut failed = false
+    let _ = client.cmd(&["BAD"]) else err {
+        failed = err.contains("SYNTAX invalid syntax")
+        Value.Null
+    }
+    assert(failed)
+
+    let mut pipe = Pipeline.new()
+    pipe.cmd(&["PING"])
+    pipe.cmd(&["BAD2"])
+    let replies = client.exec_pipeline(&pipe) else _ { [] }
+    assert(replies.len() == 2 && replies[0].is_ok() && replies[1].is_error())
+}
+
+test "HELLO 3 negotiation with AUTH, SELECT, and CLIENT SETNAME on connect" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+
+        let hello = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&hello, 0) == "HELLO" && arg_text(&hello, 1) == "3")
+        assert(
+            arg_text(&hello, 2) == "AUTH" &&
+                arg_text(&hello, 3) == "ada" &&
+                arg_text(&hello, 4) == "s3cr3t",
+        )
+        s.write_str("%2\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n", 5000) else _ {
+            return
+        }
+
+        let sel = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&sel, 0) == "SELECT" && arg_text(&sel, 1) == "2")
+        s.write_str("+OK\r\n", 5000) else _ { return }
+
+        let cn = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(
+            arg_text(&cn, 0) == "CLIENT" &&
+                arg_text(&cn, 1) == "SETNAME" &&
+                arg_text(&cn, 2) == "orders-svc",
+        )
+        s.write_str("+OK\r\n", 5000) else _ { return }
+
+        let p = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&p, 0) == "PING")
+        s.write_str("+PONG\r\n", 5000) else _ {}
+    })
+
+    let cfg = Config
+        .new("127.0.0.1", port)
+        .with_auth("ada", "s3cr3t")
+        .with_db(2)
+        .with_resp3(true)
+        .with_client_name("orders-svc")
+    let mut client = Client.connect_config(&cfg) else err {
+        assert(false, f"connect_config failed: {err}")
+        return
+    }
+    assert((client.ping() else _ { str("") }) == "PONG")
+}
+
+test "connect fails cleanly when Redis rejects AUTH with WRONGPASS" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        s.write_str("-WRONGPASS invalid username-password pair\r\n", 5000) else _ {}
+    })
+
+    let cfg = Config.new("127.0.0.1", port).with_password("wrong")
+    let _ = Client.connect_config(&cfg) else err {
+        assert(err.contains("WRONGPASS"))
+        return
+    }
+    assert(false, "expected WRONGPASS error")
+}
+
+// =========================================================================
+// Command Family Tests
+// =========================================================================
+
+test "strings, binary payloads, SET_EX, SET_NX, SET_NX_EX, and GETDEL" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut kv: [str: [u8]] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "SET" {
+                let k = arg_text(&args, 1)
+                let mut nx = false
+                for idx in 3..args.len() {
+                    if arg_text(&args, idx).to_upper() == "NX" { nx = true }
+                }
+                if nx && kv.contains(&k) {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                } else {
+                    kv[k] = args[2].copy()
+                    s.write_str("+OK\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "GET" {
+                let k = arg_text(&args, 1)
+                if let v = kv.get(&k) {
+                    let wire = bulk_bytes(v)
+                    s.write_all(&wire, 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "GETDEL" {
+                let k = arg_text(&args, 1)
+                if let v = kv.remove(&k) {
+                    let wire = bulk_bytes(&v)
+                    s.write_all(&wire, 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let bin: [u8] = [0x00u8, 0x0du8, 0x0au8, 0x7fu8, 0xffu8]
+    c.set_bytes("raw", &bin) else _ { assert(false) }
+    assert((c.get_bytes("raw") else _ { none } else []) == bin)
+
+    c.set_ex("sess", "tok1", 60) else _ { assert(false) }
+    assert((c.get("sess") else _ { none } else "") == "tok1")
+    assert((c.getdel("sess") else _ { none } else "") == "tok1")
+    assert((c.get("sess") else _ { none }).is_none())
+
+    assert(c.set_nx("lock", "a") else _ { false })
+    assert(!(c.set_nx("lock", "b") else _ { true }))
+    assert(c.set_nx_ex("lock2", "a", 30) else _ { false })
+    assert(!(c.set_nx_ex("lock2", "b", 30) else _ { true }))
+    c.close()
+}
+
+test "MSET, MGET, INCR, INCRBY, DECR, and INCRBYFLOAT" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut kv: [str: str] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "MSET" {
+                let mut i = 1usize
+                while i + 1 < args.len() {
+                    kv[arg_text(&args, i)] = arg_text(&args, i + 1)
+                    i += 2
+                }
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "MGET" {
+                let mut out = f"*{args.len() - 1}\r\n"
+                for i in 1..args.len() {
+                    let k = arg_text(&args, i)
+                    if let v = kv.get(&k) {
+                        out.push_str(&bulk(v))
+                    } else {
+                        out.push_str("$-1\r\n")
+                    }
+                }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "INCR" || cmd == "INCRBY" || cmd == "DECR" {
+                let k = arg_text(&args, 1)
+                let cur = (kv.get(&k).copy() else str("0")).parse_int() else 0
+                let d = cmd == "INCR" ?
+                    1 :
+                    (cmd == "DECR" ? -1 : (arg_text(&args, 2).parse_int() else 0))
+                let next = cur + d
+                kv[k] = f"{next}"
+                s.write_str(&f":{next}\r\n", 5000) else _ { return }
+            } else if cmd == "INCRBYFLOAT" {
+                let k = arg_text(&args, 1)
+                let cur = (kv.get(&k).copy() else str("0")).parse_float() else 0.0
+                let d = arg_text(&args, 2).parse_float() else 0.0
+                let next = cur + d
+                let txt = f"{next}"
+                kv[k] = txt.copy()
+                s.write_str(&bulk(&txt), 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.mset(&[redis.kv("a", "1"), redis.kv("b", "two")]) else _ { assert(false) }
+    let vals = c.mget(&["a", "b", "missing"]) else _ { [] }
+    assert(
+        vals.len() == 3 &&
+            (vals[0].copy() else str("")) == "1" &&
+            (vals[1].copy() else str("")) == "two" &&
+            vals[2].is_none(),
+    )
+
+    assert((c.incr("cnt") else _ { 0 }) == 1)
+    assert((c.incr_by("cnt", 9) else _ { 0 }) == 10)
+    assert((c.decr("cnt") else _ { 0 }) == 9)
+    let f = c.incr_by_float("score", 1.5) else 0.0
+    assert(f > 1.49 && f < 1.51)
+    let f2 = c.incr_by_float("score", 2.25) else 0.0
+    assert(f2 > 3.74 && f2 < 3.76)
+    c.close()
+}
+
+test "key management: EXISTS, DEL, DEL_MANY, EXPIRE, PEXPIRE, TTL, PTTL, PERSIST, TYPE, RENAME" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut keys: [str: str] = [:]
+        let mut ttls: [str: int] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "SET" {
+                keys[arg_text(&args, 1)] = arg_text(&args, 2)
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "EXISTS" {
+                let n = keys.contains(&arg_text(&args, 1)) ? 1 : 0
+                s.write_str(&f":{n}\r\n", 5000) else _ { return }
+            } else if cmd == "EXPIRE" {
+                let k = arg_text(&args, 1)
+                let secs = arg_text(&args, 2).parse_int() else 0
+                ttls[k] = secs * 1000
+                s.write_str(":1\r\n", 5000) else _ { return }
+            } else if cmd == "PEXPIRE" {
+                ttls[arg_text(&args, 1)] = arg_text(&args, 2).parse_int() else 0
+                s.write_str(":1\r\n", 5000) else _ { return }
+            } else if cmd == "TTL" {
+                let ms = ttls.get(&arg_text(&args, 1)).copy() else -1000
+                s.write_str(&f":{ms / 1000}\r\n", 5000) else _ { return }
+            } else if cmd == "PTTL" {
+                let ms = ttls.get(&arg_text(&args, 1)).copy() else -1
+                s.write_str(&f":{ms}\r\n", 5000) else _ { return }
+            } else if cmd == "PERSIST" {
+                let removed = ttls.remove(&arg_text(&args, 1)).is_some() ? 1 : 0
+                s.write_str(&f":{removed}\r\n", 5000) else _ { return }
+            } else if cmd == "TYPE" {
+                let t = keys.contains(&arg_text(&args, 1)) ? "string" : "none"
+                s.write_str(&f"+{t}\r\n", 5000) else _ { return }
+            } else if cmd == "RENAME" {
+                let old_k = arg_text(&args, 1)
+                let new_k = arg_text(&args, 2)
+                if let v = keys.remove(&old_k) {
+                    keys[new_k] = v
+                    s.write_str("+OK\r\n", 5000) else _ { return }
+                } else {
+                    s.write_str("-ERR no such key\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "DEL" {
+                let mut n = 0
+                for i in 1..args.len() {
+                    if keys.remove(&arg_text(&args, i)).is_some() { n += 1 }
+                }
+                s.write_str(&f":{n}\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.set("k1", "v1") else _ { assert(false) }
+    c.set("k2", "v2") else _ { assert(false) }
+    assert(c.exists("k1") else _ { false })
+    assert((c.key_type("k1") else _ { str("") }) == "string")
+    assert((c.key_type("missing") else _ { str("") }) == "none")
+
+    assert(c.expire("k1", 30) else _ { false })
+    assert((c.ttl("k1") else _ { 0 }) == 30)
+    assert(c.pexpire("k1", 1500) else _ { false })
+    assert((c.pttl("k1") else _ { 0 }) == 1500)
+    assert(c.persist("k1") else _ { false })
+    assert((c.pttl("k1") else _ { 0 }) == -1)
+
+    c.rename("k1", "k1_new") else _ { assert(false) }
+    assert(!(c.exists("k1") else _ { true }) && (c.exists("k1_new") else _ { false }))
+    assert((c.del("k1_new") else _ { 0 }) == 1)
+    assert((c.del_many(&["k2", "nope"]) else _ { 0 }) == 1)
+    c.close()
+}
+
+test "hashes: HSET, HGET, HMGET, HEXISTS, HLEN, HKEYS, HVALS, HDEL, HGETALL (RESP2 & RESP3)" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut h: [str: str] = [:]
+        let mut hgetall_calls = 0
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "HSET" {
+                h[arg_text(&args, 2)] = arg_text(&args, 3)
+                s.write_str(":1\r\n", 5000) else _ { return }
+            } else if cmd == "HGET" {
+                if let v = h.get(&arg_text(&args, 2)) {
+                    s.write_str(&bulk(v), 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "HMGET" {
+                let mut out = f"*{args.len() - 2}\r\n"
+                for i in 2..args.len() {
+                    if let v = h.get(&arg_text(&args, i)) {
+                        out.push_str(&bulk(v))
+                    } else {
+                        out.push_str("$-1\r\n")
+                    }
+                }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "HEXISTS" {
+                let has = h.contains(&arg_text(&args, 2)) ? 1 : 0
+                s.write_str(&f":{has}\r\n", 5000) else _ { return }
+            } else if cmd == "HLEN" {
+                s.write_str(&f":{h.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "HKEYS" {
+                let mut out = f"*{h.len()}\r\n"
+                for k, _ in &h { out.push_str(&bulk(k)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "HVALS" {
+                let mut out = f"*{h.len()}\r\n"
+                for _, v in &h { out.push_str(&bulk(v)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "HDEL" {
+                let n = h.remove(&arg_text(&args, 2)).is_some() ? 1 : 0
+                s.write_str(&f":{n}\r\n", 5000) else _ { return }
+            } else if cmd == "HGETALL" {
+                hgetall_calls += 1
+                // First call returns RESP2 flat array, second call returns RESP3 map
+                let mut out = hgetall_calls == 1 ? f"*{h.len() * 2}\r\n" : f"%{h.len()}\r\n"
+                for k, v in &h {
+                    out.push_str(&bulk(k))
+                    out.push_str(&bulk(v))
+                }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    assert((c.hset("u:1", "name", "Ada") else _ { 0 }) == 1)
+    assert((c.hset("u:1", "role", "admin") else _ { 0 }) == 1)
+    assert((c.hget("u:1", "name") else _ { none } else "") == "Ada")
+    assert(c.hexists("u:1", "role") else _ { false })
+    assert(!(c.hexists("u:1", "missing") else _ { true }))
+    assert((c.hlen("u:1") else _ { 0 }) == 2)
+
+    let hm = c.hmget("u:1", &["name", "missing", "role"]) else _ { [] }
+    assert(
+        hm.len() == 3 &&
+            (hm[0].copy() else str("")) == "Ada" &&
+            hm[1].is_none() &&
+            (hm[2].copy() else str("")) == "admin",
+    )
+
+    let keys = c.hkeys("u:1") else _ { [] }
+    let vals = c.hvals("u:1") else _ { [] }
+    assert(keys.len() == 2 && keys.contains(&str("name")) && vals.contains(&str("admin")))
+
+    let m2 = c.hgetall("u:1") else _ { [:] }
+    let m3 = c.hgetall("u:1") else _ { [:] }
+    assert(
+        (m2.get("name").copy() else str("")) == "Ada" &&
+            (m3.get("role").copy() else str("")) == "admin",
+    )
+
+    assert((c.hdel("u:1", "role") else _ { 0 }) == 1)
+    assert((c.hlen("u:1") else _ { 0 }) == 1)
+    c.close()
+}
+
+test "lists and blocking pops: LPUSH, RPUSH, LLEN, LRANGE, LPOP, RPOP, BLPOP, BRPOP" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut l: [str] = []
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "RPUSH" {
+                l.push(arg_text(&args, 2))
+                s.write_str(&f":{l.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "LPUSH" {
+                l.insert(0, arg_text(&args, 2))
+                s.write_str(&f":{l.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "LLEN" {
+                s.write_str(&f":{l.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "LRANGE" {
+                let mut out = f"*{l.len()}\r\n"
+                for x in &l { out.push_str(&bulk(x)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "LPOP" || cmd == "RPOP" {
+                if l.is_empty() {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                } else {
+                    let v = cmd == "LPOP" ? (l.remove(0) else str("")) : (l.pop() else str(""))
+                    s.write_str(&bulk(&v), 5000) else _ { return }
+                }
+            } else if cmd == "BLPOP" || cmd == "BRPOP" {
+                if l.is_empty() {
+                    s.write_str("*-1\r\n", 5000) else _ { return }
+                } else {
+                    let v = cmd == "BLPOP" ? (l.remove(0) else str("")) : (l.pop() else str(""))
+                    let k = arg_text(&args, 1)
+                    s.write_str(&f"*2\r\n{bulk(&k)}{bulk(&v)}", 5000) else _ { return }
+                }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let _ = c.rpush("q", "mid") else 0
+    let _ = c.lpush("q", "first") else 0
+    let _ = c.rpush("q", "last") else 0
+    assert((c.llen("q") else _ { 0 }) == 3)
+    assert((c.lrange("q", 0, -1) else _ { [] }) == ["first", "mid", "last"])
+
+    let b1 = c.blpop(&["q"], 1) else _ { none }
+    let p1 = b1 else {
+        assert(false)
+        return
+    }
+    assert(p1.key == "q" && p1.value == "first")
+
+    let b2 = c.brpop(&["q"], 1) else _ { none }
+    let p2 = b2 else {
+        assert(false)
+        return
+    }
+    assert(p2.key == "q" && p2.value == "last")
+
+    assert((c.lpop("q") else _ { none } else "") == "mid")
+    assert((c.blpop(&["q"], 1) else _ { none }).is_none())
+    c.close()
+}
+
+test "sets and set algebra: SADD, SREM, SCARD, SISMEMBER, SMEMBERS, SUNION, SINTER, SDIFF" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut sets: [str: [str]] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "SADD" {
+                let k = arg_text(&args, 1)
+                let m = arg_text(&args, 2)
+                let mut arr = sets.get(&k).copy() else []
+                let mut added = 0
+                if !arr.contains(&m) {
+                    arr.push(m)
+                    added = 1
+                }
+                sets[k] = arr
+                s.write_str(&f":{added}\r\n", 5000) else _ { return }
+            } else if cmd == "SREM" {
+                let k = arg_text(&args, 1)
+                let m = arg_text(&args, 2)
+                let mut arr = sets.get(&k).copy() else []
+                let before = arr.len()
+                arr.retain(|x| x != &m)
+                let removed = before - arr.len()
+                sets[k] = arr
+                s.write_str(&f":{removed}\r\n", 5000) else _ { return }
+            } else if cmd == "SCARD" {
+                let arr = sets.get(&arg_text(&args, 1)).copy() else []
+                s.write_str(&f":{arr.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "SISMEMBER" {
+                let arr = sets.get(&arg_text(&args, 1)).copy() else []
+                let has = arr.contains(&arg_text(&args, 2)) ? 1 : 0
+                s.write_str(&f":{has}\r\n", 5000) else _ { return }
+            } else if cmd == "SMEMBERS" {
+                let arr = sets.get(&arg_text(&args, 1)).copy() else []
+                let mut out = f"~{arr.len()}\r\n"
+                for x in &arr { out.push_str(&bulk(x)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "SUNION" {
+                let mut res: [str] = []
+                for i in 1..args.len() {
+                    let arr = sets.get(&arg_text(&args, i)).copy() else []
+                    for x in &arr { if !res.contains(x) { res.push(x.copy()) } }
+                }
+                let mut out = f"*{res.len()}\r\n"
+                for x in &res { out.push_str(&bulk(x)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "SINTER" {
+                let a = sets.get(&arg_text(&args, 1)).copy() else []
+                let b = sets.get(&arg_text(&args, 2)).copy() else []
+                let mut res: [str] = []
+                for x in &a { if b.contains(x) { res.push(x.copy()) } }
+                let mut out = f"*{res.len()}\r\n"
+                for x in &res { out.push_str(&bulk(x)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "SDIFF" {
+                let a = sets.get(&arg_text(&args, 1)).copy() else []
+                let b = sets.get(&arg_text(&args, 2)).copy() else []
+                let mut res: [str] = []
+                for x in &a { if !b.contains(x) { res.push(x.copy()) } }
+                let mut out = f"*{res.len()}\r\n"
+                for x in &res { out.push_str(&bulk(x)) }
+                s.write_str(&out, 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let _ = c.sadd("s1", "a") else 0
+    let _ = c.sadd("s1", "b") else 0
+    let _ = c.sadd("s2", "b") else 0
+    let _ = c.sadd("s2", "c") else 0
+    assert((c.scard("s1") else _ { 0 }) == 2)
+    assert(c.sismember("s1", "a") else _ { false })
+    assert((c.smembers("s1") else _ { [] }).len() == 2)
+    assert((c.sunion(&["s1", "s2"]) else _ { [] }).len() == 3)
+    assert((c.sinter(&["s1", "s2"]) else _ { [] }) == ["b"])
+    assert((c.sdiff(&["s1", "s2"]) else _ { [] }) == ["a"])
+    assert((c.srem("s1", "a") else _ { 0 }) == 1)
+    c.close()
+}
+
+test "sorted sets: ZADD, ZADD_MANY, ZCARD, ZSCORE, ZINCRBY, ZRANK, ZREVRANK, ZREM" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut scores: [str: float] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "ZADD" {
+                let mut added = 0
+                let mut i = 2usize
+                while i + 1 < args.len() {
+                    let sc = arg_text(&args, i).parse_float() else 0.0
+                    let mem = arg_text(&args, i + 1)
+                    if !scores.contains(&mem) { added += 1 }
+                    scores[mem] = sc
+                    i += 2
+                }
+                s.write_str(&f":{added}\r\n", 5000) else _ { return }
+            } else if cmd == "ZCARD" {
+                s.write_str(&f":{scores.len()}\r\n", 5000) else _ { return }
+            } else if cmd == "ZSCORE" {
+                if let sc = scores.get(&arg_text(&args, 2)) {
+                    let txt = f"{*sc}"
+                    s.write_str(&bulk(&txt), 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "ZINCRBY" {
+                let d = arg_text(&args, 2).parse_float() else 0.0
+                let mem = arg_text(&args, 3)
+                let cur = scores.get(&mem).copy() else 0.0
+                let next = cur + d
+                scores[mem] = next
+                let txt = f"{next}"
+                s.write_str(&bulk(&txt), 5000) else _ { return }
+            } else if cmd == "ZRANK" {
+                let mem = arg_text(&args, 2)
+                if let sc = scores.get(&mem) {
+                    let mut rank = 0
+                    for _, other in &scores {
+                        if other < *sc { rank += 1 }
+                    }
+                    s.write_str(&f":{rank}\r\n", 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "ZREVRANK" {
+                let mem = arg_text(&args, 2)
+                if let sc = scores.get(&mem) {
+                    let mut rank = 0
+                    for _, other in &scores {
+                        if other > *sc { rank += 1 }
+                    }
+                    s.write_str(&f":{rank}\r\n", 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "ZREM" {
+                let n = scores.remove(&arg_text(&args, 2)).is_some() ? 1 : 0
+                s.write_str(&f":{n}\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    assert((c.zadd("lb", 100.0, "ada") else _ { 0 }) == 1)
+    assert(
+        (c.zadd_many("lb", &[redis.zmember("grace", 250.5), redis.zmember("alan", 180.0)]) else _ {
+            0
+        }) ==
+            2,
+    )
+    assert((c.zcard("lb") else _ { 0 }) == 3)
+    assert((c.zscore("lb", "grace") else _ { none } else 0.0) == 250.5)
+    assert((c.zscore("lb", "nobody") else _ { none }).is_none())
+    assert((c.zrank("lb", "ada") else _ { none } else -1) == 0)
+    assert((c.zrevrank("lb", "grace") else _ { none } else -1) == 0)
+    assert((c.zincrby("lb", 200.0, "ada") else _ { 0.0 }) == 300.0)
+    assert((c.zrevrank("lb", "ada") else _ { none } else -1) == 0)
+    assert((c.zrem("lb", "alan") else _ { 0 }) == 1)
+    assert((c.zcard("lb") else _ { 0 }) == 2)
+    c.close()
+}
+
+test "sorted sets ranges: ZRANGE, ZREVRANGE, WITHSCORES (RESP2 & RESP3), ZCOUNT, ZRANGEBYSCORE" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "ZRANGE" {
+                if args.len() == 5 && arg_text(&args, 4) == "WITHSCORES" {
+                    // RESP2 flat array
+                    s.write_str(
+                        "*4\r\n$3\r\nada\r\n$3\r\n100\r\n$5\r\ngrace\r\n$5\r\n250.5\r\n",
+                        5000,
+                    ) else _ { return }
+                } else {
+                    s.write_str("*2\r\n$3\r\nada\r\n$5\r\ngrace\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "ZREVRANGE" {
+                if args.len() == 5 && arg_text(&args, 4) == "WITHSCORES" {
+                    // RESP3 nested pairs [[member, double], ...]
+                    s.write_str(
+                        "*2\r\n*2\r\n$5\r\ngrace\r\n,250.5\r\n*2\r\n$3\r\nada\r\n,100\r\n",
+                        5000,
+                    ) else _ { return }
+                } else {
+                    s.write_str("*2\r\n$5\r\ngrace\r\n$3\r\nada\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "ZCOUNT" {
+                assert(arg_text(&args, 2) == "100" && arg_text(&args, 3) == "300")
+                s.write_str(":2\r\n", 5000) else _ { return }
+            } else if cmd == "ZRANGEBYSCORE" {
+                assert(arg_text(&args, 2) == "-inf" && arg_text(&args, 3) == "+inf")
+                s.write_str("*2\r\n$3\r\nada\r\n$5\r\ngrace\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    assert((c.zrange("lb", 0, -1) else _ { [] }) == ["ada", "grace"])
+    let ws = c.zrange_with_scores("lb", 0, -1) else _ { [] }
+    assert(
+        ws.len() == 2 &&
+            ws[0].member == "ada" &&
+            ws[0].score == 100.0 &&
+            ws[1].member == "grace" &&
+            ws[1].score == 250.5,
+    )
+
+    assert((c.zrevrange("lb", 0, -1) else _ { [] }) == ["grace", "ada"])
+    let rws = c.zrevrange_with_scores("lb", 0, -1) else _ { [] }
+    assert(
+        rws.len() == 2 &&
+            rws[0].member == "grace" &&
+            rws[0].score == 250.5 &&
+            rws[1].member == "ada",
+    )
+
+    assert((c.zcount("lb", "100", "300") else _ { 0 }) == 2)
+    assert((c.zrangebyscore("lb", "-inf", "+inf") else _ { [] }) == ["ada", "grace"])
+    c.close()
+}
+
+test "transactions: MULTI and EXEC execute queued commands atomically" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut in_tx = false
+        let mut count = 0
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "MULTI" {
+                in_tx = true
+                count = 0
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "EXEC" {
+                in_tx = false
+                assert(count == 2)
+                s.write_str("*2\r\n+OK\r\n:42\r\n", 5000) else _ { return }
+            } else if in_tx {
+                count += 1
+                s.write_str("+QUEUED\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.multi() else _ { assert(false) }
+    let q1 = c.cmd(&["SET", "acct", "41"]) else _ { Value.Null }
+    assert((q1.as_str() else "") == "QUEUED")
+    let q2 = c.cmd(&["INCR", "acct"]) else _ { Value.Null }
+    assert((q2.as_str() else "") == "QUEUED")
+    let res = c.exec() else _ { none }
+    let items = res else {
+        assert(false)
+        return
+    }
+    assert(items.len() == 2 && items[0].is_ok() && (items[1].as_int() else 0) == 42)
+    c.close()
+}
+
+test "transactions: WATCH abort returns none from EXEC, plus DISCARD and UNWATCH" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "WATCH" || cmd == "UNWATCH" || cmd == "MULTI" || cmd == "DISCARD" {
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "SET" {
+                s.write_str("+QUEUED\r\n", 5000) else _ { return }
+            } else if cmd == "EXEC" {
+                // Aborted transaction due to WATCH conflict -> null array
+                s.write_str("*-1\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.watch(&["balance:1", "balance:2"]) else _ { assert(false) }
+    c.multi() else _ { assert(false) }
+    let _ = c.cmd(&["SET", "balance:1", "0"]) else _ { Value.Null }
+    let aborted = c.exec() else err {
+        assert(false, f"exec failed: {err}")
+        return
+    }
+    assert(aborted.is_none())
+
+    c.watch(&["k"]) else _ { assert(false) }
+    c.unwatch() else _ { assert(false) }
+    c.multi() else _ { assert(false) }
+    c.discard() else _ { assert(false) }
+    c.close()
+}
+
+test "Lua scripting: EVAL, SCRIPT LOAD, and EVALSHA" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "EVAL" {
+                assert(arg_text(&args, 2) == "1")
+                assert(arg_text(&args, 3) == "mykey")
+                assert(arg_text(&args, 4) == "10" && arg_text(&args, 5) == "20")
+                s.write_str(":30\r\n", 5000) else _ { return }
+            } else if cmd == "SCRIPT" && arg_text(&args, 1).to_upper() == "LOAD" {
+                s.write_str(&bulk("6b1bf486c81ceb7edf3c093f4c48582e38c0e791"), 5000) else _ {
+                    return
+                }
+            } else if cmd == "EVALSHA" {
+                assert(arg_text(&args, 1) == "6b1bf486c81ceb7edf3c093f4c48582e38c0e791")
+                assert(
+                    arg_text(&args, 2) == "1" &&
+                        arg_text(&args, 3) == "k1" &&
+                        arg_text(&args, 4) == "ok",
+                )
+                s.write_str("+ok\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let v = c.eval(
+        "return tonumber(ARGV[1]) + tonumber(ARGV[2])",
+        &["mykey"],
+        &["10", "20"],
+    ) else err {
+        assert(false, f"eval failed: {err}")
+        return
+    }
+    assert((v.as_int() else 0) == 30)
+
+    let sha = c.script_load("return ARGV[1]") else err {
+        assert(false, f"script_load failed: {err}")
+        return
+    }
+    assert(sha.len() == 40)
+
+    let v2 = c.evalsha(&sha, &["k1"], &["ok"]) else err {
+        assert(false, f"evalsha failed: {err}")
+        return
+    }
+    assert((v2.as_str() else "") == "ok")
+    c.close()
+}
+
+test "Redis Streams: XADD, XLEN, XRANGE, and XREAD (RESP2, RESP3, and null timeout)" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut xread_calls = 0
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "XADD" {
+                assert(arg_text(&args, 1) == "events" && arg_text(&args, 2) == "*")
+                assert(arg_text(&args, 3) == "user" && arg_text(&args, 4) == "ada")
+                s.write_str(&bulk("1700000000000-0"), 5000) else _ { return }
+            } else if cmd == "XLEN" {
+                s.write_str(":2\r\n", 5000) else _ { return }
+            } else if cmd == "XRANGE" {
+                assert(arg_text(&args, 4) == "COUNT" && arg_text(&args, 5) == "10")
+                let reply = "*2\r\n*2\r\n$15\r\n1700000000000-0\r\n*4\r\n$4\r\nuser\r\n$3\r\nada\r\n$2\r\nop\r\n$5\r\nlogin\r\n*2\r\n$15\r\n1700000000001-0\r\n*2\r\n$4\r\nuser\r\n$5\r\ngrace\r\n"
+                s.write_str(reply, 5000) else _ { return }
+            } else if cmd == "XREAD" {
+                xread_calls += 1
+                if xread_calls == 1 {
+                    // RESP2 nested array
+                    let r = "*1\r\n*2\r\n$6\r\nevents\r\n*1\r\n*2\r\n$15\r\n1700000000000-0\r\n*2\r\n$4\r\nuser\r\n$3\r\nada\r\n"
+                    s.write_str(r, 5000) else _ { return }
+                } else if xread_calls == 2 {
+                    // RESP3 map {events: [[id, [k, v]]]}
+                    let r = "%1\r\n$6\r\nevents\r\n*1\r\n*2\r\n$15\r\n1700000000001-0\r\n*2\r\n$4\r\nuser\r\n$5\r\ngrace\r\n"
+                    s.write_str(r, 5000) else _ { return }
+                } else {
+                    s.write_str("_\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let id = c.xadd("events", "*", &[redis.kv("user", "ada"), redis.kv("op", "login")]) else err {
+        assert(false, f"xadd failed: {err}")
+        return
+    }
+    assert(id == "1700000000000-0")
+    assert((c.xlen("events") else _ { 0 }) == 2)
+
+    let range = c.xrange("events", "-", "+", 10) else err {
+        assert(false, f"xrange failed: {err}")
+        return
+    }
+    assert(range.len() == 2)
+    assert(
+        range[0].id == "1700000000000-0" &&
+            (range[0].fields.get("user").copy() else str("")) == "ada",
+    )
+    assert((range[0].fields.get("op").copy() else str("")) == "login")
+    assert(
+        range[1].id == "1700000000001-0" &&
+            (range[1].fields.get("user").copy() else str("")) == "grace",
+    )
+
+    let r1 = c.xread("events", "0-0", 5, none) else _ { [] }
+    assert(r1.len() == 1 && r1[0].id == "1700000000000-0")
+    let r2 = c.xread("events", "1700000000000-0", 5, 100) else _ { [] }
+    assert(r2.len() == 1 && r2[0].id == "1700000000001-0")
+    let r3 = c.xread("events", "$", none, 10) else _ { [] }
+    assert(r3.is_empty())
+    c.close()
+}
+
+test "SCAN multi-page cursor iteration with MATCH and COUNT" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "SCAN" {
+                let cur = arg_text(&args, 1)
+                if cur == "0" {
+                    assert(arg_text(&args, 2) == "MATCH" && arg_text(&args, 3) == "user:*")
+                    assert(arg_text(&args, 4) == "COUNT" && arg_text(&args, 5) == "2")
+                    s.write_str(
+                        "*2\r\n$2\r\n42\r\n*2\r\n$6\r\nuser:1\r\n$6\r\nuser:2\r\n",
+                        5000,
+                    ) else _ { return }
+                } else {
+                    assert(cur == "42")
+                    s.write_str("*2\r\n$1\r\n0\r\n*1\r\n$6\r\nuser:3\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let mut cursor = str("0")
+    let mut all: [str] = []
+    while true {
+        let page = c.scan(&cursor, str("user:*"), 2) else err {
+            assert(false, f"scan failed: {err}")
+            return
+        }
+        for item in &page.items { all.push(item.copy()) }
+        cursor = page.cursor
+        if cursor == "0" { break }
+    }
+    assert(all == ["user:1", "user:2", "user:3"])
+    c.close()
+}
+
+test "HSCAN, SSCAN, and ZSCAN decode fields, set items, and scored members" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "HSCAN" {
+                s.write_str(
+                    "*2\r\n$1\r\n0\r\n*4\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n",
+                    5000,
+                ) else _ { return }
+            } else if cmd == "SSCAN" {
+                s.write_str("*2\r\n$1\r\n0\r\n*2\r\n$2\r\nm1\r\n$2\r\nm2\r\n", 5000) else _ {
+                    return
+                }
+            } else if cmd == "ZSCAN" {
+                s.write_str(
+                    "*2\r\n$1\r\n0\r\n*4\r\n$3\r\nada\r\n$4\r\n12.5\r\n$5\r\ngrace\r\n$2\r\n99\r\n",
+                    5000,
+                ) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let hp = c.hscan("h", "0", none, none) else _ {
+        assert(false)
+        return
+    }
+    assert(
+        hp.cursor == "0" &&
+            (hp.fields.get("f1").copy() else str("")) == "v1" &&
+            (hp.fields.get("f2").copy() else str("")) == "v2",
+    )
+
+    let sp = c.sscan("s", "0", none, 10) else _ {
+        assert(false)
+        return
+    }
+    assert(sp.cursor == "0" && sp.items == ["m1", "m2"])
+
+    let zp = c.zscan("z", "0", str("*"), 10) else _ {
+        assert(false)
+        return
+    }
+    assert(
+        zp.cursor == "0" &&
+            zp.members.len() == 2 &&
+            zp.members[0].member == "ada" &&
+            zp.members[0].score == 12.5,
+    )
+    c.close()
+}
+
+test "Pipeline batches cmd, cmd_owned, cmd_bytes and preserves per-item errors" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        for _ in 0..4 {
+            let _ = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        }
+        s.write_str("+OK\r\n:7\r\n-ERR boom\r\n$3\r\nval\r\n", 5000) else _ {}
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let mut pipe = Pipeline.new()
+    assert(pipe.is_empty())
+    pipe.cmd(&["SET", "a", "1"])
+    pipe.cmd_owned(&[str("INCR"), str("n")])
+    pipe.cmd(&["BAD"])
+    pipe.cmd_bytes(&[[71u8, 69u8, 84u8], [97u8]])
+    assert(pipe.len() == 4)
+
+    let replies = c.exec_pipeline(&pipe) else err {
+        assert(false, f"exec_pipeline failed: {err}")
+        return
+    }
+    assert(replies.len() == 4)
+    assert(replies[0].is_ok())
+    assert((replies[1].as_int() else 0) == 7)
+    assert(replies[2].is_error())
+    assert((replies[3].as_str() else "") == "val")
+
+    pipe.clear()
+    assert(pipe.is_empty())
+}
+
+test "Pub/Sub delivers messages over both RESP2 arrays and RESP3 Push frames" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let pub_cmd = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&pub_cmd, 0) == "PUBLISH")
+        s.write_str(":3\r\n", 5000) else _ { return }
+
+        let sub_cmd = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&sub_cmd, 0) == "SUBSCRIBE")
+        // RESP2 subscribe ack + RESP2 message + RESP3 Push (>) message
+        let wire = "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nmsg-1\r\n>3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nmsg-2\r\n"
+        s.write_str(wire, 5000) else _ { return }
+
+        let unsub = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&unsub, 0) == "UNSUBSCRIBE")
+        s.write_str("*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n", 5000) else _ {}
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    assert((c.publish("news", "hi") else _ { 0 }) == 3)
+    c.subscribe(&["news"]) else _ { assert(false) }
+
+    let m1 = c.next_message() else err {
+        assert(false, f"next_message 1 failed: {err}")
+        return
+    }
+    assert(m1.pattern.is_none() && m1.channel == "news" && m1.payload == "msg-1")
+
+    let m2 = c.next_message() else err {
+        assert(false, f"next_message 2 failed: {err}")
+        return
+    }
+    assert(m2.pattern.is_none() && m2.channel == "news" && m2.payload == "msg-2")
+    c.unsubscribe(&["news"]) else _ { assert(false) }
+}
+
+test "Pattern Pub/Sub (PSUBSCRIBE / PUNSUBSCRIBE) populates pattern, channel, and payload" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let psub = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&psub, 0) == "PSUBSCRIBE" && arg_text(&psub, 1) == "orders.*")
+        let wire = "*3\r\n$10\r\npsubscribe\r\n$8\r\norders.*\r\n:1\r\n>4\r\n$8\r\npmessage\r\n$8\r\norders.*\r\n$14\r\norders.created\r\n$4\r\n#101\r\n"
+        s.write_str(wire, 5000) else _ { return }
+
+        let punsub = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+        assert(arg_text(&punsub, 0) == "PUNSUBSCRIBE")
+        s.write_str("*3\r\n$12\r\npunsubscribe\r\n$8\r\norders.*\r\n:0\r\n", 5000) else _ {}
+    })
+
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.psubscribe(&["orders.*"]) else _ { assert(false) }
+    let msg = c.next_message() else err {
+        assert(false, f"pmessage failed: {err}")
+        return
+    }
+    assert(
+        (msg.pattern else "") == "orders.*" &&
+            msg.channel == "orders.created" &&
+            msg.payload == "#101",
+    )
+    c.punsubscribe(&["orders.*"]) else _ { assert(false) }
+}
+
+test "Pool handles 12 concurrent tasks bounded by max_open=3 with connection reuse" {
     let listener = net.TcpListener.bind("127.0.0.1", 0) else {
         assert(false)
         return
     }
     let port = listener.port()
-    let srv = sync.spawn(|| run_mock_redis(listener))
 
-    let url = f"redis://default:secret@127.0.0.1:{port}/2"
-    let mut client = Client.connect_url(&url) else err {
-        assert(false, f"connect_url failed: {err}")
+    // Multi-connection mock server handling up to 3 connections in parallel
+    sync.spawn(|| {
+        for _ in 0..3 {
+            let s = listener.accept(2000) else _ { break }
+            sync.spawn(|| {
+                let mut s = s
+                let mut buf: [u8] = []
+                let mut pos = 0usize
+                while true {
+                    let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+                    let cmd = arg_text(&args, 0).to_upper()
+                    if cmd == "ECHO" {
+                        let txt = arg_text(&args, 1)
+                        s.write_str(&bulk(&txt), 5000) else _ { return }
+                    } else if cmd == "QUIT" {
+                        return
+                    }
+                }
+            })
+        }
+    })
+
+    let pool = Pool.new(Config.new("127.0.0.1", port), 3, 3).with_acquire_timeout(5000)
+    let mut tasks: [sync.Task[int]] = []
+    for n in 1..=12 {
+        let p = pool.share()
+        tasks.push(sync.spawn(|| {
+            let mut conn = p.acquire() else _ { return -1 }
+            let n_str = f"{n}"
+            let v = conn.cmd(&["ECHO", &n_str]) else _ {
+                conn.close()
+                return -1
+            }
+            let got = v.as_int() else -1
+            p.release(conn)
+            return got
+        }))
+    }
+    let out = sync.wait_each(tasks)
+    assert(out == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+
+    let st = pool.stats()
+    assert(
+        st.active == 0 &&
+            st.idle >= 1 &&
+            st.idle <= 3 &&
+            st.total_created >= 1 &&
+            st.total_created <= 3,
+    )
+    pool.close_all()
+    assert(pool.idle_count() == 0)
+}
+
+test "Pool saturation times out and close_all rejects further acquires" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let _ = read_mock_cmd(&mut s, &mut buf, &mut pos)
+    })
+
+    let pool = Pool.new(Config.new("127.0.0.1", port), 1, 1).with_acquire_timeout(100)
+    let held = pool.acquire() else err {
+        assert(false, f"initial acquire failed: {err}")
         return
     }
+    assert(pool.stats().active == 1)
 
-    assert((client.ping() else _ { str("") }) == "PONG")
-
-    // Binary-safe SET/GET with embedded 0x00, 0xFF, and \r\n
-    let bin_val: [u8] = [0x00u8, 0x0du8, 0x0au8, 0x42u8, 0xffu8]
-    client.set_bytes("bin", &bin_val) else _ { assert(false) }
-    assert((client.get_bytes("bin") else _ { none } else []) == bin_val)
-
-    // SET NX, EXISTS, EXPIRE, TTL, MGET, INCRBY, DECR, DEL_MANY
-    assert(client.set_nx("lock:1", "ownerA") else _ { false })
-    assert(!(client.set_nx("lock:1", "ownerB") else _ { true }))
-    assert(client.exists("lock:1") else _ { false })
-    assert(client.expire("lock:1", 60) else _ { false })
-    assert((client.ttl("lock:1") else _ { 0 }) == 60)
-
-    let mg = client.mget(&["lock:1", "missing"]) else _ { [] }
-    assert(mg.len() == 2 && (mg[0].copy() else str("")) == "ownerA" && mg[1].is_none())
-
-    assert((client.incr_by("hits", 10) else _ { 0 }) == 10)
-    assert((client.decr("hits") else _ { 0 }) == 9)
-    assert((client.del_many(&["bin", "lock:1"]) else _ { 0 }) == 2)
-
-    // Hashes (including RESP3 Map HGETALL), Lists, Sets
-    assert((client.hset("user:1", "name", "Ada") else _ { 0 }) == 1)
-    assert((client.hget("user:1", "name") else _ { none } else "") == "Ada")
-    let h = client.hgetall("user:1") else _ { [:] }
-    assert((h.get("name").copy() else str("")) == "Ada")
-    assert((client.hdel("user:1", "name") else _ { 0 }) == 1)
-    assert((client.hget("user:1", "name") else _ { none }).is_none())
-
-    let _ = client.rpush("jobs", "b") else 0
-    let _ = client.lpush("jobs", "a") else 0
-    assert((client.llen("jobs") else _ { 0 }) == 2)
-    assert((client.lrange("jobs", 0, -1) else _ { [] }) == ["a", "b"])
-    assert((client.lpop("jobs") else _ { none } else "") == "a")
-    assert((client.rpop("jobs") else _ { none } else "") == "b")
-
-    let _ = client.sadd("tags", "kraken") else 0
-    assert(client.sismember("tags", "kraken") else _ { false })
-    assert((client.smembers("tags") else _ { [] }) == ["kraken"])
-    assert((client.srem("tags", "kraken") else _ { 0 }) == 1)
-
-    // Error propagation on direct cmd vs preserved Value.Error in pipeline
-    let mut got_err = false
-    let _ = client.cmd(&["BOGUSCMD"]) else err {
-        got_err = err.contains("unknown command")
-        Value.Null
-    }
-    assert(got_err)
-
-    let mut pipe = Pipeline.new()
-    pipe.cmd(&["SET", "p1", "one"])
-    pipe.cmd(&["BOGUSCMD"])
-    pipe.cmd(&["GET", "p1"])
-    let replies = client.exec_pipeline(&pipe) else _ { [] }
-    assert(replies.len() == 3)
-    assert(replies[0].is_ok())
-    when &replies[1] {
-        Error(e) { assert(e.contains("unknown command")) }
-        _ { assert(false, "expected Value.Error in pipeline") }
-    }
-    assert((replies[2].as_str() else "") == "one")
-
-    // Pub/Sub publish, subscribe, receive, unsubscribe
-    assert((client.publish("news", "hi") else _ { 0 }) == 2)
-    client.subscribe(&["news"]) else _ { assert(false) }
-    let msg = client.next_message() else err {
-        assert(false, f"next_message failed: {err}")
+    let mut timed_out = false
+    let _ = pool.acquire() else err {
+        timed_out = err.contains("timed out")
+        pool.release(held)
+        assert(timed_out)
+        pool.close_all()
+        let mut closed_err = false
+        let _ = pool.acquire() else e2 {
+            closed_err = e2.contains("closed")
+            assert(closed_err)
+            return
+        }
+        assert(false, "expected closed error")
         return
     }
-    assert(msg.channel == "news" && msg.payload == "hello pubsub")
-    client.unsubscribe(&["news"]) else _ { assert(false) }
-
-    srv.wait()
+    pool.release(held)
+    pool.close_all()
+    assert(false, "expected timeout error")
 }

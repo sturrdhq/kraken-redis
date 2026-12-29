@@ -4,21 +4,99 @@ pub struct MapEntry {
     pub value: Value
 }
 
+/// A key/field and value pair used by `MSET`, `XADD`, and multi-field commands.
+pub struct FieldValue {
+    pub field: str
+    pub value: str
+}
+
+/// Convenience constructor for `FieldValue`.
+pub fn kv(field: &str, value: &str) -> FieldValue {
+    return FieldValue(field: field.copy(), value: value.copy())
+}
+
+/// A member and floating-point score in a Redis Sorted Set (`ZSET`).
+pub struct ZMember {
+    pub member: str
+    pub score: float
+}
+
+pub fn zmember(member: &str, score: float) -> ZMember {
+    return ZMember(member: member.copy(), score: score)
+}
+
+/// One entry in a Redis Stream returned by `XRANGE` or `XREAD`.
+pub struct StreamEntry {
+    pub id: str
+    pub fields: [str: str]
+}
+
+/// One page returned by `SCAN` or `SSCAN`.
+pub struct ScanPage {
+    pub cursor: str
+    pub items: [str]
+}
+
+/// One page returned by `HSCAN`.
+pub struct HashScanPage {
+    pub cursor: str
+    pub fields: [str: str]
+}
+
+/// One page returned by `ZSCAN`.
+pub struct ZScanPage {
+    pub cursor: str
+    pub members: [ZMember]
+}
+
+/// Key and value popped by `BLPOP` or `BRPOP`.
+pub struct PopItem {
+    pub key: str
+    pub value: str
+}
+
+/// A message delivered on a subscribed Pub/Sub channel or pattern (`PSUBSCRIBE`).
+pub struct PubSubMessage {
+    pub pattern: str?
+    pub channel: str
+    pub payload: str
+}
+
+/// Snapshot of connection pool utilization returned by `Pool.stats`.
+pub struct PoolStats {
+    pub active: usize
+    pub idle: usize
+    pub total_created: int
+    pub max_open: usize
+    pub max_idle: usize
+}
+
 /// Decoded RESP2 or RESP3 value returned by Redis / Valkey.
 pub enum Value {
     Simple(str)
     Error(str)
+    BlobError(str)
     Int(int)
     Double(float)
+    BigNumber(str)
     Bool(bool)
     Bulk([u8])
+    VerbatimString(format: str, data: [u8])
     Null
     Array([Value])
+    Push([Value])
     Map([MapEntry])
 
     pub fn is_null(&self) -> bool {
         return when self {
             Null { true }
+            _ { false }
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        return when self {
+            Error(_) | BlobError(_) { true }
             _ { false }
         }
     }
@@ -30,22 +108,28 @@ pub enum Value {
         }
     }
 
-    /// Returns the value as a UTF-8 string (for Simple, Bulk, or Int).
+    /// Returns the value as a UTF-8 string (for Simple, Bulk, VerbatimString, Int, Double, BigNumber).
     pub fn as_str(&self) -> str? {
         return when self {
             Simple(s) { s.copy() }
             Bulk(bytes) {
                 if let t = bytes.text() { t.copy() } else { none }
             }
+            VerbatimString(_, data) {
+                if let t = data.text() { t.copy() } else { none }
+            }
             Int(n) { f"{n}" }
+            Double(f) { f"{f}" }
+            BigNumber(s) { s.copy() }
             _ { none }
         }
     }
 
-    /// Returns raw bytes for a Bulk or Simple string reply.
+    /// Returns raw bytes for a Bulk, VerbatimString, or Simple string reply.
     pub fn as_bytes(&self) -> [u8]? {
         return when self {
             Bulk(bytes) { bytes.copy() }
+            VerbatimString(_, data) { data.copy() }
             Simple(s) {
                 let mut out: [u8] = []
                 for b in s.bytes() { out.push(b) }
@@ -67,6 +151,19 @@ pub enum Value {
         }
     }
 
+    /// Returns the floating-point value (from Double, Int, Simple, or Bulk).
+    pub fn as_float(&self) -> float? {
+        return when self {
+            Double(f) { f }
+            Int(n) { n as float }
+            Simple(s) { s.parse_float() }
+            Bulk(bytes) {
+                if let t = bytes.text() { t.parse_float() } else { none }
+            }
+            _ { none }
+        }
+    }
+
     pub fn as_bool(&self) -> bool? {
         return when self {
             Bool(b) { b }
@@ -78,13 +175,35 @@ pub enum Value {
     pub fn as_array(&self) -> &[Value]? from self {
         return when self {
             Array(items) { items }
+            Push(items) { items }
+            _ { none }
+        }
+    }
+
+    pub fn as_map(&self) -> &[MapEntry]? from self {
+        return when self {
+            Map(entries) { entries }
             _ { none }
         }
     }
 }
 
-/// Encodes a Redis command from string arguments as a RESP array of bulk strings.
+/// Encodes a Redis command from string slice arguments as a RESP array of bulk strings.
 pub fn encode_command(args: &[&str]) -> [u8] {
+    let mut out: [u8] = []
+    out.reserve(args.len() * 16 + 16)
+    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
+    for arg in args {
+        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
+        push_str_bytes(&mut out, arg)
+        out.push('\r')
+        out.push('\n')
+    }
+    return out
+}
+
+/// Encodes a Redis command from owned string arguments as a RESP array of bulk strings.
+pub fn encode_command_owned(args: &[str]) -> [u8] {
     let mut out: [u8] = []
     out.reserve(args.len() * 16 + 16)
     push_str_bytes(&mut out, &f"*{args.len()}\r\n")
