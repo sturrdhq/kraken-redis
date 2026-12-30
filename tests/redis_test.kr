@@ -1491,3 +1491,107 @@ test "Pool saturation times out and close_all rejects further acquires" {
     pool.close_all()
     assert(false, "expected timeout error")
 }
+
+struct CachedSession {
+    user_id: int
+    role: str
+    active: bool
+}
+
+test "everyday API: redis.connect, set_json_ttl, get_json, set_int, get_int, mset_map, xadd_map" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        let mut kv: [str: str] = [:]
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "SET" {
+                kv[arg_text(&args, 1)] = arg_text(&args, 2)
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "GET" {
+                if let v = kv.get(&arg_text(&args, 1)) {
+                    s.write_str(&bulk(v), 5000) else _ { return }
+                } else {
+                    s.write_str("$-1\r\n", 5000) else _ { return }
+                }
+            } else if cmd == "MSET" {
+                let mut i = 1usize
+                while i + 1 < args.len() {
+                    kv[arg_text(&args, i)] = arg_text(&args, i + 1)
+                    i += 2
+                }
+                s.write_str("+OK\r\n", 5000) else _ { return }
+            } else if cmd == "XADD" {
+                s.write_str(&bulk("1700000000001-0"), 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    // Connects cleanly using bare "host:port"
+    let mut r = redis.connect(&f"127.0.0.1:{port}") else err {
+        assert(false, f"redis.connect failed: {err}")
+        return
+    }
+
+    let sess = CachedSession(user_id: 42, role: str("admin"), active: true)
+    r.set_json_ttl("sess:42", &sess, 3600) else _ { assert(false) }
+    let got: CachedSession? = r.get_json("sess:42") else _ {
+        assert(false)
+        return
+    }
+    let decoded = got else {
+        assert(false)
+        return
+    }
+    assert(decoded.user_id == 42 && decoded.role == "admin" && decoded.active)
+
+    let missing: CachedSession? = r.get_json("sess:none") else _ {
+        assert(false)
+        return
+    }
+    assert(missing.is_none())
+
+    r.set_int("counter", 77) else _ { assert(false) }
+    assert((r.get_int("counter") else _ { none } else 0) == 77)
+    assert((r.get_int("missing") else _ { none }).is_none())
+
+    r.mset_map(&[str("k1"): str("v1"), str("k2"): str("v2")]) else _ { assert(false) }
+    assert((r.get("k1") else _ { none } else "") == "v1")
+    assert((r.get("k2") else _ { none } else "") == "v2")
+
+    let sid = r.xadd_map("events", "*", &[str("user"): str("ada"), str("op"): str("join")]) else _ {
+        str("")
+    }
+    assert(sid == "1700000000001-0")
+    r.close()
+}
+
+test "everyday API: redis.pool and pool.with_conn auto-release connections" {
+    let port = spawn_single_mock(|s| {
+        let mut s = s
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while true {
+            let args = read_mock_cmd(&mut s, &mut buf, &mut pos) else { return }
+            let cmd = arg_text(&args, 0).to_upper()
+            if cmd == "PING" {
+                s.write_str("+PONG\r\n", 5000) else _ { return }
+            } else if cmd == "QUIT" {
+                return
+            }
+        }
+    })
+
+    let p = redis.pool(&f"127.0.0.1:{port}") else err {
+        assert(false, f"redis.pool failed: {err}")
+        return
+    }
+    let pong = p.with_conn(|c| try c.ping()) else _ { str("") }
+    assert(pong == "PONG")
+    assert(p.stats().active == 0 && p.stats().idle == 1)
+    p.close_all()
+}

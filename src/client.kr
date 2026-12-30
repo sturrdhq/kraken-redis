@@ -1,4 +1,5 @@
 import "std/clock"
+import "std/json"
 import "std/net"
 import "std/sync"
 import Mutex from "std/sync"
@@ -263,6 +264,43 @@ pub struct Client {
         let _ = try self.cmd(&["SET", key, value, "EX", &ttl])
     }
 
+    /// Readable alias for `set_ex`.
+    pub fn set_ttl(&mut self, key: &str, value: &str, ttl_secs: int) fails str {
+        try self.set_ex(key, value, ttl_secs)
+    }
+
+    /// Stores an integer value directly.
+    pub fn set_int(&mut self, key: &str, value: int) fails str {
+        let s = f"{value}"
+        try self.set(key, &s)
+    }
+
+    /// Fetches a key and parses it as an integer, or returns `none` if missing.
+    pub fn get_int(&mut self, key: &str) -> int? fails str {
+        let s = try self.get(key) else { return none }
+        let n = s.parse_int() else { fail f"value for key '{key}' is not an integer: '{s}'" }
+        return n
+    }
+
+    /// Serializes any plain struct or value as JSON and stores it at `key`.
+    pub fn set_json[T](&mut self, key: &str, value: &T) fails str {
+        let text = json.stringify(value)
+        try self.set(key, &text)
+    }
+
+    /// Serializes any plain struct or value as JSON and stores it with a TTL in seconds.
+    pub fn set_json_ttl[T](&mut self, key: &str, value: &T, ttl_secs: int) fails str {
+        let text = json.stringify(value)
+        try self.set_ex(key, &text, ttl_secs)
+    }
+
+    /// Fetches a JSON value and decodes it directly into `T?`.
+    pub fn get_json[T](&mut self, key: &str) -> T? fails str {
+        let text = try self.get(key) else { return none }
+        let decoded: T = try json.parse(&text)
+        return decoded
+    }
+
     pub fn set_nx(&mut self, key: &str, value: &str) -> bool fails str {
         let v = try self.cmd(&["SET", key, value, "NX"])
         return v.is_ok()
@@ -281,6 +319,18 @@ pub struct Client {
         for p in pairs {
             args.push(p.field.copy())
             args.push(p.value.copy())
+        }
+        let _ = try self.cmd_owned(&args)
+    }
+
+    /// Sets multiple key-value pairs directly from a map (`&["a": "1", "b": "2"]`).
+    pub fn mset_map(&mut self, pairs: &[str: str]) fails str {
+        if pairs.is_empty() { return }
+        let mut args: [str] = [str("MSET")]
+        args.reserve(1 + pairs.len() * 2)
+        for k, v in pairs {
+            args.push(k.copy())
+            args.push(v.copy())
         }
         let _ = try self.cmd_owned(&args)
     }
@@ -710,6 +760,21 @@ pub struct Client {
         for f in fields {
             args.push(f.field.copy())
             args.push(f.value.copy())
+        }
+        let v = try self.cmd_owned(&args)
+        return v.as_str() else { fail str("expected stream entry ID from XADD") }
+    }
+
+    /// Appends a stream entry directly from a plain map (`&["user": "ada", "op": "login"]`).
+    pub fn xadd_map(&mut self, stream: &str, id: &str, fields: &[str: str]) -> str fails str {
+        if fields.is_empty() {
+            fail str("XADD requires at least one field-value pair")
+        }
+        let mut args: [str] = [str("XADD"), stream.copy(), id.copy()]
+        args.reserve(3 + fields.len() * 2)
+        for k, v in fields {
+            args.push(k.copy())
+            args.push(v.copy())
         }
         let v = try self.cmd_owned(&args)
         return v.as_str() else { fail str("expected stream entry ID from XADD") }
@@ -1369,4 +1434,44 @@ pub struct Pool {
             ),
         )
     }
+
+    /// Acquires a connection, runs `body`, and always returns the connection to the pool afterward.
+    pub fn with_conn[T](&self, body: &mut fn(&mut Client) -> T fails str) -> T from body fails str {
+        let mut conn = try self.acquire()
+        let out = body(&mut conn) else err {
+            self.release(conn)
+            fail err
+        }
+        self.release(conn)
+        return out
+    }
+}
+
+/// Connects to Redis using a URL (`"redis://..."`, `"rediss://..."`) or `"host:port"`.
+pub fn connect(addr: &str) -> Client fails str {
+    let trimmed = addr.trim()
+    if trimmed.starts_with("redis://") || trimmed.starts_with("rediss://") {
+        return try Client.connect_url(trimmed)
+    }
+    return try Client.connect_url(&f"redis://{trimmed}")
+}
+
+/// Connects to a plain TCP Redis server at `host:port`.
+pub fn connect_to(host: &str, port: u16) -> Client fails str {
+    return try Client.connect(host, port)
+}
+
+/// Creates a Redis connection pool from a URL or `"host:port"` with sensible defaults (`max_idle = 8`, `max_open = 16`).
+pub fn pool(addr: &str) -> Pool fails str {
+    return try pool_with(addr, 16)
+}
+
+/// Creates a Redis connection pool with a custom maximum open connection limit.
+pub fn pool_with(addr: &str, max_open: int) -> Pool fails str {
+    let trimmed = addr.trim()
+    let url = (trimmed.starts_with("redis://") || trimmed.starts_with("rediss://")) ?
+        trimmed.copy() :
+        f"redis://{trimmed}"
+    let cap = max_open.max(1)
+    return try Pool.from_url(&url, cap.min(8), cap)
 }
