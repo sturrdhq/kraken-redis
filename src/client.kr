@@ -24,11 +24,27 @@ enum Transport {
     }
 }
 
-/// Batches multiple commands into a single network write (`Client.exec_pipeline`).
+/// Batches multiple Redis commands into a single network write, sent with `Client.exec_pipeline`.
+///
+/// ```kraken
+/// import "redis"
+/// import { Pipeline } from "redis"
+///
+/// fn batch_update(r: &mut redis.Client) fails str {
+///     let mut pipe = Pipeline.new()
+///     pipe.cmd(&["SET", "user:1:name", "Ada"])
+///     pipe.cmd(&["INCR", "users:count"])
+///     pipe.cmd(&["GET", "user:1:name"])
+///
+///     let replies = try r.exec_pipeline(&pipe)
+///     print(replies.len())
+/// }
+/// ```
 pub struct Pipeline {
     wire: [u8]
     count: usize
 
+    /// Creates an empty command pipeline.
     pub fn new() -> Pipeline {
         return Pipeline(wire: [], count: 0)
     }
@@ -60,23 +76,40 @@ pub struct Pipeline {
         self.count += 1
     }
 
+    /// Returns the number of commands currently queued in the pipeline.
     pub fn len(&self) -> usize {
         return self.count
     }
 
+    /// Returns `true` if no commands are currently queued in the pipeline.
     pub fn is_empty(&self) -> bool {
         return self.count == 0
     }
 
+    /// Discards all queued commands and resets the buffer for reuse.
     pub fn clear(&mut self) {
         self.wire.clear()
         self.count = 0
     }
 }
 
-/// A connected Redis / Valkey client supporting RESP2/RESP3 commands, sorted sets,
-/// transactions (`MULTI`/`EXEC`/`WATCH`), Lua scripting, Streams, cursor scanning,
-/// pipelining, pattern Pub/Sub, and connection pooling.
+/// A connected Redis or Valkey client supporting RESP2 and RESP3 commands,
+/// strings, JSON helpers, hashes, lists, sets, sorted sets, transactions
+/// (`MULTI`/`EXEC`/`WATCH`), Lua scripting, Streams, cursor scanning,
+/// pipelining, and Pub/Sub.
+///
+/// ```kraken
+/// import "redis"
+///
+/// fn main() fails str {
+///     let mut r = try redis.connect("redis://127.0.0.1:6379")
+///     try r.set_ttl("greeting", "hello", 60)
+///     let val = try r.get("greeting")
+///     let hits = try r.incr("hits")
+///     print(val else "", hits)
+///     r.close()
+/// }
+/// ```
 pub struct Client {
     io: Transport
     buf: [u8]
@@ -144,10 +177,12 @@ pub struct Client {
         return client
     }
 
+    /// Returns `true` if the connection has been closed or failed on a prior I/O error.
     pub fn is_closed(&self) -> bool {
         return self.is_broken
     }
 
+    /// Sends `QUIT` on a best-effort basis and marks the client closed.
     pub fn close(self) {
         let mut s = self
         if !s.is_broken {
@@ -158,7 +193,7 @@ pub struct Client {
     }
 
     /// Sends a raw Redis command and returns the decoded RESP `Value`.
-    /// Fails if Redis returns an `-ERR` or `!` BlobError reply.
+    /// Fails if Redis returns an error or RESP3 blob error reply.
     pub fn cmd(&mut self, args: &[&str]) -> Value fails str {
         let wire = encode_command(args)
         try self.send_raw(&wire)
@@ -201,24 +236,29 @@ pub struct Client {
 
     // --- Connection & Server ---
 
+    /// Negotiates the RESP protocol version (`2` or `3`) via `HELLO` and returns the server reply.
     pub fn hello(&mut self, proto: int) -> Value fails str {
         let p = f"{proto}"
         return try self.cmd(&["HELLO", &p])
     }
 
+    /// Sends `PING` and returns the server response text (typically `"PONG"`).
     pub fn ping(&mut self) -> str fails str {
         let v = try self.cmd(&["PING"])
         return v.as_str() else str("")
     }
 
+    /// Authenticates the connection with a password using `AUTH <password>`.
     pub fn auth(&mut self, password: &str) fails str {
         let _ = try self.cmd(&["AUTH", password])
     }
 
+    /// Authenticates the connection with an ACL username and password using `AUTH`.
     pub fn auth_user(&mut self, username: &str, password: &str) fails str {
         let _ = try self.cmd(&["AUTH", username, password])
     }
 
+    /// Switches the connection to logical database `db` using `SELECT`.
     pub fn select(&mut self, db: int) fails str {
         let db_s = f"{db}"
         let _ = try self.cmd(&["SELECT", &db_s])
@@ -226,6 +266,8 @@ pub struct Client {
 
     // --- Strings & Counters ---
 
+    /// Fetches the UTF-8 string value stored at `key`, or returns `none` if the key does not exist.
+    /// Fails if the stored bytes are not valid UTF-8.
     pub fn get(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["GET", key])
         if v.is_null() { return none }
@@ -233,22 +275,27 @@ pub struct Client {
         return s
     }
 
+    /// Fetches the raw byte value stored at `key`, or returns `none` if the key does not exist.
     pub fn get_bytes(&mut self, key: &str) -> [u8]? fails str {
         let v = try self.cmd(&["GET", key])
         if v.is_null() { return none }
         return v.as_bytes()
     }
 
+    /// Fetches the string value at `key` and deletes it atomically (`GETDEL`),
+    /// returning `none` if the key does not exist.
     pub fn getdel(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["GETDEL", key])
         if v.is_null() { return none }
         return v.as_str()
     }
 
+    /// Stores string `value` at `key` (`SET`).
     pub fn set(&mut self, key: &str, value: &str) fails str {
         let _ = try self.cmd(&["SET", key, value])
     }
 
+    /// Stores binary-safe raw bytes at `key` (`SET`).
     pub fn set_bytes(&mut self, key: &str, value: &[u8]) fails str {
         let mut key_bytes: [u8] = []
         push_str_bytes(&mut key_bytes, key)
@@ -259,6 +306,7 @@ pub struct Client {
         let _ = try self.cmd_bytes(&[cmd_name, key_bytes, val_copy])
     }
 
+    /// Stores string `value` at `key` with an expiration time of `ttl_secs` seconds (`SET ... EX`).
     pub fn set_ex(&mut self, key: &str, value: &str, ttl_secs: int) fails str {
         let ttl = f"{ttl_secs}"
         let _ = try self.cmd(&["SET", key, value, "EX", &ttl])
@@ -289,29 +337,63 @@ pub struct Client {
     }
 
     /// Serializes any plain struct or value as JSON and stores it with a TTL in seconds.
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// struct Session {
+    ///     user_id: int
+    ///     role: str
+    /// }
+    ///
+    /// fn save_session(r: &mut redis.Client) fails str {
+    ///     let sess = Session(user_id: 42, role: str("admin"))
+    ///     try r.set_json_ttl("sess:42", &sess, 3600)
+    /// }
+    /// ```
     pub fn set_json_ttl[T](&mut self, key: &str, value: &T, ttl_secs: int) fails str {
         let text = json.stringify(value)
         try self.set_ex(key, &text, ttl_secs)
     }
 
-    /// Fetches a JSON value and decodes it directly into `T?`.
+    /// Fetches a JSON string from `key` and decodes it directly into `T?`.
+    /// Returns `none` if `key` does not exist.
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// struct Session {
+    ///     user_id: int
+    ///     role: str
+    /// }
+    ///
+    /// fn load_session(r: &mut redis.Client) -> Session? fails str {
+    ///     let sess: Session? = try r.get_json("sess:42")
+    ///     return sess
+    /// }
+    /// ```
     pub fn get_json[T](&mut self, key: &str) -> T? fails str {
         let text = try self.get(key) else { return none }
         let decoded: T = try json.parse(&text)
         return decoded
     }
 
+    /// Sets `key` to `value` only if `key` does not already exist (`SET ... NX`).
+    /// Returns `true` if the key was created.
     pub fn set_nx(&mut self, key: &str, value: &str) -> bool fails str {
         let v = try self.cmd(&["SET", key, value, "NX"])
         return v.is_ok()
     }
 
+    /// Sets `key` to `value` with a TTL in seconds only if `key` does not already exist (`SET ... EX ... NX`).
+    /// Returns `true` if the key was created.
     pub fn set_nx_ex(&mut self, key: &str, value: &str, ttl_secs: int) -> bool fails str {
         let ttl = f"{ttl_secs}"
         let v = try self.cmd(&["SET", key, value, "EX", &ttl, "NX"])
         return v.is_ok()
     }
 
+    /// Sets multiple key-value pairs atomically (`MSET`). Does nothing if `pairs` is empty.
     pub fn mset(&mut self, pairs: &[FieldValue]) fails str {
         if pairs.is_empty() { return }
         let mut args: [str] = [str("MSET")]
@@ -323,7 +405,15 @@ pub struct Client {
         let _ = try self.cmd_owned(&args)
     }
 
-    /// Sets multiple key-value pairs directly from a map (`&["a": "1", "b": "2"]`).
+    /// Sets multiple key-value pairs atomically from a string map (`MSET`).
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// fn seed_flags(r: &mut redis.Client) fails str {
+    ///     try r.mset_map(&[str("flag:beta"): str("on"), str("flag:search"): str("v2")])
+    /// }
+    /// ```
     pub fn mset_map(&mut self, pairs: &[str: str]) fails str {
         if pairs.is_empty() { return }
         let mut args: [str] = [str("MSET")]
@@ -335,6 +425,7 @@ pub struct Client {
         let _ = try self.cmd_owned(&args)
     }
 
+    /// Fetches multiple keys in one request (`MGET`), returning `none` for missing keys.
     pub fn mget(&mut self, keys: &[&str]) -> [str?] fails str {
         if keys.is_empty() { return [] }
         let mut args: [&str] = ["MGET"]
@@ -353,23 +444,27 @@ pub struct Client {
         return out
     }
 
+    /// Increments the integer stored at `key` by `1` (`INCR`) and returns the new value.
     pub fn incr(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["INCR", key])
         return v.as_int() else { fail str("expected integer reply from INCR") }
     }
 
+    /// Increments the integer stored at `key` by `delta` (`INCRBY`) and returns the new value.
     pub fn incr_by(&mut self, key: &str, delta: int) -> int fails str {
         let d = f"{delta}"
         let v = try self.cmd(&["INCRBY", key, &d])
         return v.as_int() else { fail str("expected integer reply from INCRBY") }
     }
 
+    /// Increments the floating-point value stored at `key` by `delta` (`INCRBYFLOAT`) and returns the new value.
     pub fn incr_by_float(&mut self, key: &str, delta: float) -> float fails str {
         let d = f"{delta}"
         let v = try self.cmd(&["INCRBYFLOAT", key, &d])
         return v.as_float() else { fail str("expected float reply from INCRBYFLOAT") }
     }
 
+    /// Decrements the integer stored at `key` by `1` (`DECR`) and returns the new value.
     pub fn decr(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["DECR", key])
         return v.as_int() else { fail str("expected integer reply from DECR") }
@@ -377,11 +472,13 @@ pub struct Client {
 
     // --- Keys & Expiration ---
 
+    /// Deletes `key` (`DEL`) and returns the number of keys removed (`0` or `1`).
     pub fn del(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["DEL", key])
         return v.as_int() else { fail str("expected integer reply from DEL") }
     }
 
+    /// Deletes all listed `keys` in one command (`DEL`) and returns the count removed.
     pub fn del_many(&mut self, keys: &[&str]) -> int fails str {
         if keys.is_empty() { return 0 }
         let mut args: [&str] = ["DEL"]
@@ -390,60 +487,73 @@ pub struct Client {
         return v.as_int() else { fail str("expected integer reply from DEL") }
     }
 
+    /// Returns `true` if `key` exists (`EXISTS`).
     pub fn exists(&mut self, key: &str) -> bool fails str {
         let v = try self.cmd(&["EXISTS", key])
         return (v.as_int() else 0) > 0
     }
 
+    /// Sets a timeout on `key` in seconds (`EXPIRE`). Returns `true` if the timeout was set.
     pub fn expire(&mut self, key: &str, ttl_secs: int) -> bool fails str {
         let ttl = f"{ttl_secs}"
         let v = try self.cmd(&["EXPIRE", key, &ttl])
         return (v.as_int() else 0) > 0
     }
 
+    /// Sets a timeout on `key` in milliseconds (`PEXPIRE`). Returns `true` if the timeout was set.
     pub fn pexpire(&mut self, key: &str, ttl_ms: int) -> bool fails str {
         let ttl = f"{ttl_ms}"
         let v = try self.cmd(&["PEXPIRE", key, &ttl])
         return (v.as_int() else 0) > 0
     }
 
+    /// Returns the remaining time to live of `key` in seconds (`TTL`),
+    /// `-1` if no expiry is set, or `-2` if the key does not exist.
     pub fn ttl(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["TTL", key])
         return v.as_int() else { fail str("expected integer reply from TTL") }
     }
 
+    /// Returns the remaining time to live of `key` in milliseconds (`PTTL`),
+    /// `-1` if no expiry is set, or `-2` if the key does not exist.
     pub fn pttl(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["PTTL", key])
         return v.as_int() else { fail str("expected integer reply from PTTL") }
     }
 
+    /// Removes any existing expiration on `key` (`PERSIST`). Returns `true` if a timeout was removed.
     pub fn persist(&mut self, key: &str) -> bool fails str {
         let v = try self.cmd(&["PERSIST", key])
         return (v.as_int() else 0) > 0
     }
 
+    /// Returns the Redis data type name stored at `key` (`TYPE`), or `"none"` if missing.
     pub fn key_type(&mut self, key: &str) -> str fails str {
         let v = try self.cmd(&["TYPE", key])
         return v.as_str() else str("none")
     }
 
+    /// Renames `old_key` to `new_key` (`RENAME`), overwriting `new_key` if it exists.
     pub fn rename(&mut self, old_key: &str, new_key: &str) fails str {
         let _ = try self.cmd(&["RENAME", old_key, new_key])
     }
 
     // --- Hashes ---
 
+    /// Sets `field` to `value` in the hash at `key` (`HSET`) and returns the number of new fields created.
     pub fn hset(&mut self, key: &str, field: &str, value: &str) -> int fails str {
         let v = try self.cmd(&["HSET", key, field, value])
         return v.as_int() else 0
     }
 
+    /// Returns the value of `field` in the hash at `key` (`HGET`), or `none` if missing.
     pub fn hget(&mut self, key: &str, field: &str) -> str? fails str {
         let v = try self.cmd(&["HGET", key, field])
         if v.is_null() { return none }
         return v.as_str()
     }
 
+    /// Fetches multiple fields from the hash at `key` (`HMGET`), returning `none` for missing fields.
     pub fn hmget(&mut self, key: &str, fields: &[&str]) -> [str?] fails str {
         if fields.is_empty() { return [] }
         let mut args: [&str] = ["HMGET", key]
@@ -458,31 +568,38 @@ pub struct Client {
         return out
     }
 
+    /// Removes `field` from the hash at `key` (`HDEL`) and returns the number of removed fields.
     pub fn hdel(&mut self, key: &str, field: &str) -> int fails str {
         let v = try self.cmd(&["HDEL", key, field])
         return v.as_int() else 0
     }
 
+    /// Returns `true` if `field` exists in the hash at `key` (`HEXISTS`).
     pub fn hexists(&mut self, key: &str, field: &str) -> bool fails str {
         let v = try self.cmd(&["HEXISTS", key, field])
         return (v.as_int() else 0) > 0
     }
 
+    /// Returns the number of fields in the hash at `key` (`HLEN`).
     pub fn hlen(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["HLEN", key])
         return v.as_int() else 0
     }
 
+    /// Returns all field names in the hash at `key` (`HKEYS`).
     pub fn hkeys(&mut self, key: &str) -> [str] fails str {
         let v = try self.cmd(&["HKEYS", key])
         return try value_to_str_list(&v, "HKEYS")
     }
 
+    /// Returns all field values in the hash at `key` (`HVALS`).
     pub fn hvals(&mut self, key: &str) -> [str] fails str {
         let v = try self.cmd(&["HVALS", key])
         return try value_to_str_list(&v, "HVALS")
     }
 
+    /// Returns all fields and values of the hash at `key` as a map (`HGETALL`),
+    /// handling both RESP2 flat arrays and RESP3 maps.
     pub fn hgetall(&mut self, key: &str) -> [str: str] fails str {
         let v = try self.cmd(&["HGETALL", key])
         return try value_to_str_map(&v, "HGETALL")
@@ -490,32 +607,40 @@ pub struct Client {
 
     // --- Lists ---
 
+    /// Prepends `value` to the head of the list at `key` (`LPUSH`) and returns the new length.
     pub fn lpush(&mut self, key: &str, value: &str) -> int fails str {
         let v = try self.cmd(&["LPUSH", key, value])
         return v.as_int() else 0
     }
 
+    /// Appends `value` to the tail of the list at `key` (`RPUSH`) and returns the new length.
     pub fn rpush(&mut self, key: &str, value: &str) -> int fails str {
         let v = try self.cmd(&["RPUSH", key, value])
         return v.as_int() else 0
     }
 
+    /// Removes and returns the first element of the list at `key` (`LPOP`), or `none` if empty.
     pub fn lpop(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["LPOP", key])
         if v.is_null() { return none }
         return v.as_str()
     }
 
+    /// Removes and returns the last element of the list at `key` (`RPOP`), or `none` if empty.
     pub fn rpop(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["RPOP", key])
         if v.is_null() { return none }
         return v.as_str()
     }
 
+    /// Blocks up to `timeout_secs` seconds (`0` to wait indefinitely) to pop from the head
+    /// of the first non-empty list in `keys` (`BLPOP`), returning `none` on timeout.
     pub fn blpop(&mut self, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
         return try self.blocking_pop("BLPOP", keys, timeout_secs)
     }
 
+    /// Blocks up to `timeout_secs` seconds (`0` to wait indefinitely) to pop from the tail
+    /// of the first non-empty list in `keys` (`BRPOP`), returning `none` on timeout.
     pub fn brpop(&mut self, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
         return try self.blocking_pop("BRPOP", keys, timeout_secs)
     }
@@ -535,11 +660,14 @@ pub struct Client {
         )
     }
 
+    /// Returns the number of elements in the list at `key` (`LLEN`).
     pub fn llen(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["LLEN", key])
         return v.as_int() else 0
     }
 
+    /// Returns elements of the list at `key` in the inclusive range `start..=stop` (`LRANGE`),
+    /// where negative indices count from the end.
     pub fn lrange(&mut self, key: &str, start: int, stop: int) -> [str] fails str {
         let s = f"{start}"
         let e = f"{stop}"
@@ -549,31 +677,37 @@ pub struct Client {
 
     // --- Sets ---
 
+    /// Adds `member` to the set at `key` (`SADD`) and returns `1` if added or `0` if already present.
     pub fn sadd(&mut self, key: &str, member: &str) -> int fails str {
         let v = try self.cmd(&["SADD", key, member])
         return v.as_int() else 0
     }
 
+    /// Removes `member` from the set at `key` (`SREM`) and returns `1` if removed or `0` if absent.
     pub fn srem(&mut self, key: &str, member: &str) -> int fails str {
         let v = try self.cmd(&["SREM", key, member])
         return v.as_int() else 0
     }
 
+    /// Returns the number of members in the set at `key` (`SCARD`).
     pub fn scard(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["SCARD", key])
         return v.as_int() else 0
     }
 
+    /// Returns `true` if `member` belongs to the set at `key` (`SISMEMBER`).
     pub fn sismember(&mut self, key: &str, member: &str) -> bool fails str {
         let v = try self.cmd(&["SISMEMBER", key, member])
         return (v.as_int() else 0) > 0
     }
 
+    /// Returns all members of the set at `key` (`SMEMBERS`).
     pub fn smembers(&mut self, key: &str) -> [str] fails str {
         let v = try self.cmd(&["SMEMBERS", key])
         return try value_to_str_list(&v, "SMEMBERS")
     }
 
+    /// Returns the union of all sets listed in `keys` (`SUNION`).
     pub fn sunion(&mut self, keys: &[&str]) -> [str] fails str {
         if keys.is_empty() { return [] }
         let mut args: [&str] = ["SUNION"]
@@ -582,6 +716,7 @@ pub struct Client {
         return try value_to_str_list(&v, "SUNION")
     }
 
+    /// Returns the intersection of all sets listed in `keys` (`SINTER`).
     pub fn sinter(&mut self, keys: &[&str]) -> [str] fails str {
         if keys.is_empty() { return [] }
         let mut args: [&str] = ["SINTER"]
@@ -590,6 +725,7 @@ pub struct Client {
         return try value_to_str_list(&v, "SINTER")
     }
 
+    /// Returns members of the first set in `keys` that are absent from all subsequent sets (`SDIFF`).
     pub fn sdiff(&mut self, keys: &[&str]) -> [str] fails str {
         if keys.is_empty() { return [] }
         let mut args: [&str] = ["SDIFF"]
@@ -600,12 +736,16 @@ pub struct Client {
 
     // --- Sorted Sets (ZSET) ---
 
+    /// Adds or updates `member` with `score` in the sorted set at `key` (`ZADD`),
+    /// returning the number of newly added members.
     pub fn zadd(&mut self, key: &str, score: float, member: &str) -> int fails str {
         let sc = f"{score}"
         let v = try self.cmd(&["ZADD", key, &sc, member])
         return v.as_int() else 0
     }
 
+    /// Adds or updates multiple scored members in the sorted set at `key` (`ZADD`),
+    /// returning the number of newly added members.
     pub fn zadd_many(&mut self, key: &str, members: &[ZMember]) -> int fails str {
         if members.is_empty() { return 0 }
         let mut args: [str] = [str("ZADD"), key.copy()]
@@ -618,40 +758,48 @@ pub struct Client {
         return v.as_int() else 0
     }
 
+    /// Removes `member` from the sorted set at `key` (`ZREM`) and returns the number removed.
     pub fn zrem(&mut self, key: &str, member: &str) -> int fails str {
         let v = try self.cmd(&["ZREM", key, member])
         return v.as_int() else 0
     }
 
+    /// Returns the floating-point score of `member` in the sorted set at `key` (`ZSCORE`), or `none` if absent.
     pub fn zscore(&mut self, key: &str, member: &str) -> float? fails str {
         let v = try self.cmd(&["ZSCORE", key, member])
         if v.is_null() { return none }
         return v.as_float()
     }
 
+    /// Returns the zero-based ascending rank of `member` in the sorted set at `key` (`ZRANK`), or `none` if absent.
     pub fn zrank(&mut self, key: &str, member: &str) -> int? fails str {
         let v = try self.cmd(&["ZRANK", key, member])
         if v.is_null() { return none }
         return v.as_int()
     }
 
+    /// Returns the zero-based descending rank of `member` in the sorted set at `key` (`ZREVRANK`), or `none` if absent.
     pub fn zrevrank(&mut self, key: &str, member: &str) -> int? fails str {
         let v = try self.cmd(&["ZREVRANK", key, member])
         if v.is_null() { return none }
         return v.as_int()
     }
 
+    /// Returns the number of members in the sorted set at `key` (`ZCARD`).
     pub fn zcard(&mut self, key: &str) -> int fails str {
         let v = try self.cmd(&["ZCARD", key])
         return v.as_int() else 0
     }
 
+    /// Increments the score of `member` in the sorted set at `key` by `delta` (`ZINCRBY`) and returns the new score.
     pub fn zincrby(&mut self, key: &str, delta: float, member: &str) -> float fails str {
         let d = f"{delta}"
         let v = try self.cmd(&["ZINCRBY", key, &d, member])
         return v.as_float() else { fail str("expected float reply from ZINCRBY") }
     }
 
+    /// Returns members of the sorted set at `key` in the inclusive range `start..=stop`
+    /// ordered from lowest to highest score (`ZRANGE`).
     pub fn zrange(&mut self, key: &str, start: int, stop: int) -> [str] fails str {
         let s = f"{start}"
         let e = f"{stop}"
@@ -659,6 +807,8 @@ pub struct Client {
         return try value_to_str_list(&v, "ZRANGE")
     }
 
+    /// Returns members and scores in the inclusive range `start..=stop`
+    /// ordered from lowest to highest score (`ZRANGE ... WITHSCORES`).
     pub fn zrange_with_scores(&mut self, key: &str, start: int, stop: int) -> [ZMember] fails str {
         let s = f"{start}"
         let e = f"{stop}"
@@ -666,6 +816,8 @@ pub struct Client {
         return try value_to_zmembers(&v, "ZRANGE WITHSCORES")
     }
 
+    /// Returns members of the sorted set at `key` in the inclusive range `start..=stop`
+    /// ordered from highest to lowest score (`ZREVRANGE`).
     pub fn zrevrange(&mut self, key: &str, start: int, stop: int) -> [str] fails str {
         let s = f"{start}"
         let e = f"{stop}"
@@ -673,6 +825,8 @@ pub struct Client {
         return try value_to_str_list(&v, "ZREVRANGE")
     }
 
+    /// Returns members and scores in the inclusive range `start..=stop`
+    /// ordered from highest to lowest score (`ZREVRANGE ... WITHSCORES`).
     pub fn zrevrange_with_scores(
         &mut self,
         key: &str,
@@ -685,11 +839,14 @@ pub struct Client {
         return try value_to_zmembers(&v, "ZREVRANGE WITHSCORES")
     }
 
+    /// Returns the count of members in `key` with scores between `min` and `max` (`ZCOUNT`).
+    /// Supports Redis score bounds such as `"-inf"`, `"+inf"`, and exclusive bounds like `"(0"`.
     pub fn zcount(&mut self, key: &str, min: &str, max: &str) -> int fails str {
         let v = try self.cmd(&["ZCOUNT", key, min, max])
         return v.as_int() else 0
     }
 
+    /// Returns members in `key` with scores between `min` and `max` in ascending order (`ZRANGEBYSCORE`).
     pub fn zrangebyscore(&mut self, key: &str, min: &str, max: &str) -> [str] fails str {
         let v = try self.cmd(&["ZRANGEBYSCORE", key, min, max])
         return try value_to_str_list(&v, "ZRANGEBYSCORE")
@@ -697,6 +854,20 @@ pub struct Client {
 
     // --- Transactions (MULTI / EXEC / DISCARD / WATCH / UNWATCH) ---
 
+    /// Starts a transaction block (`MULTI`) so subsequent commands queue until `exec` or `discard`.
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// fn transfer_credit(r: &mut redis.Client) -> bool fails str {
+    ///     try r.watch(&["balance:1"])
+    ///     try r.multi()
+    ///     let _ = try r.cmd(&["DECRBY", "balance:1", "10"])
+    ///     let _ = try r.cmd(&["INCRBY", "balance:2", "10"])
+    ///     let replies = try r.exec()
+    ///     return replies.is_some()
+    /// }
+    /// ```
     pub fn multi(&mut self) fails str {
         let _ = try self.cmd(&["MULTI"])
     }
@@ -711,10 +882,12 @@ pub struct Client {
         return items.copy()
     }
 
+    /// Discards all commands queued since `multi` and exits transaction mode (`DISCARD`).
     pub fn discard(&mut self) fails str {
         let _ = try self.cmd(&["DISCARD"])
     }
 
+    /// Marks `keys` for optimistic locking so `exec` aborts if any watched key changes (`WATCH`).
     pub fn watch(&mut self, keys: &[&str]) fails str {
         if keys.is_empty() { return }
         let mut args: [&str] = ["WATCH"]
@@ -722,12 +895,14 @@ pub struct Client {
         let _ = try self.cmd(&args)
     }
 
+    /// Clears all keys currently watched on this connection (`UNWATCH`).
     pub fn unwatch(&mut self) fails str {
         let _ = try self.cmd(&["UNWATCH"])
     }
 
     // --- Lua Scripting ---
 
+    /// Evaluates a Lua `script` on the server with `keys` (`KEYS`) and `args` (`ARGV`) (`EVAL`).
     pub fn eval(&mut self, script: &str, keys: &[&str], args: &[&str]) -> Value fails str {
         let mut cmd_args: [str] = [str("EVAL"), script.copy(), f"{keys.len()}"]
         cmd_args.reserve(3 + keys.len() + args.len())
@@ -736,11 +911,13 @@ pub struct Client {
         return try self.cmd_owned(&cmd_args)
     }
 
+    /// Loads a Lua `script` into the server script cache (`SCRIPT LOAD`) and returns its SHA-1 digest.
     pub fn script_load(&mut self, script: &str) -> str fails str {
         let v = try self.cmd(&["SCRIPT", "LOAD", script])
         return v.as_str() else { fail str("expected SHA1 string reply from SCRIPT LOAD") }
     }
 
+    /// Executes a cached Lua script identified by `sha1` with `keys` and `args` (`EVALSHA`).
     pub fn evalsha(&mut self, sha1: &str, keys: &[&str], args: &[&str]) -> Value fails str {
         let mut cmd_args: [str] = [str("EVALSHA"), sha1.copy(), f"{keys.len()}"]
         cmd_args.reserve(3 + keys.len() + args.len())
@@ -751,6 +928,8 @@ pub struct Client {
 
     // --- Redis Streams ---
 
+    /// Appends an entry with `fields` to `stream` under `id` (use `"*"` for an auto-generated ID) (`XADD`).
+    /// Returns the assigned entry ID and fails if `fields` is empty.
     pub fn xadd(&mut self, stream: &str, id: &str, fields: &[FieldValue]) -> str fails str {
         if fields.is_empty() {
             fail str("XADD requires at least one field-value pair")
@@ -765,7 +944,18 @@ pub struct Client {
         return v.as_str() else { fail str("expected stream entry ID from XADD") }
     }
 
-    /// Appends a stream entry directly from a plain map (`&["user": "ada", "op": "login"]`).
+    /// Appends a stream entry directly from a plain map under `id` (use `"*"` for an auto-generated ID) (`XADD`).
+    /// Returns the assigned entry ID and fails if `fields` is empty.
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// fn log_event(r: &mut redis.Client) fails str {
+    ///     let id = try r.xadd_map("events", "*", &[str("user"): str("ada"), str("op"): str("login")])
+    ///     let entries = try r.xrange("events", "-", "+", 10)
+    ///     print(id, entries.len())
+    /// }
+    /// ```
     pub fn xadd_map(&mut self, stream: &str, id: &str, fields: &[str: str]) -> str fails str {
         if fields.is_empty() {
             fail str("XADD requires at least one field-value pair")
@@ -780,11 +970,14 @@ pub struct Client {
         return v.as_str() else { fail str("expected stream entry ID from XADD") }
     }
 
+    /// Returns the number of entries in `stream` (`XLEN`).
     pub fn xlen(&mut self, stream: &str) -> int fails str {
         let v = try self.cmd(&["XLEN", stream])
         return v.as_int() else 0
     }
 
+    /// Reads entries from `stream` between `start` and `end` IDs (such as `"-"` and `"+"`),
+    /// optionally limited to `count` entries (`XRANGE`).
     pub fn xrange(
         &mut self,
         stream: &str,
@@ -801,6 +994,8 @@ pub struct Client {
         return try parse_stream_entries(&v)
     }
 
+    /// Reads entries newer than `last_id` from `stream` (`XREAD`), optionally capped at `count`
+    /// and blocking up to `block_ms` milliseconds. Returns an empty list on timeout.
     pub fn xread(
         &mut self,
         stream: &str,
@@ -843,6 +1038,24 @@ pub struct Client {
 
     // --- Cursor Scanning (SCAN / HSCAN / SSCAN / ZSCAN) ---
 
+    /// Incrementally scans keys in the current database starting from `cursor` (`"0"` to begin),
+    /// with optional glob `match_pat` and `count` hint (`SCAN`).
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// fn list_sessions(r: &mut redis.Client) fails str {
+    ///     let mut cursor = str("0")
+    ///     while true {
+    ///         let page = try r.scan(&cursor, str("sess:*"), 100)
+    ///         for key in &page.items {
+    ///             print(key)
+    ///         }
+    ///         if page.cursor == "0" { break }
+    ///         cursor = page.cursor
+    ///     }
+    /// }
+    /// ```
     pub fn scan(&mut self, cursor: &str, match_pat: str?, count: int?) -> ScanPage fails str {
         let mut args: [str] = [str("SCAN"), cursor.copy()]
         append_scan_opts(&mut args, match_pat, count)
@@ -854,6 +1067,8 @@ pub struct Client {
         return ScanPage(cursor: next_cur, items: items)
     }
 
+    /// Incrementally scans members of the set at `key` starting from `cursor`,
+    /// with optional glob `match_pat` and `count` hint (`SSCAN`).
     pub fn sscan(
         &mut self,
         key: &str,
@@ -871,6 +1086,8 @@ pub struct Client {
         return ScanPage(cursor: next_cur, items: items)
     }
 
+    /// Incrementally scans fields and values of the hash at `key` starting from `cursor`,
+    /// with optional glob `match_pat` and `count` hint (`HSCAN`).
     pub fn hscan(
         &mut self,
         key: &str,
@@ -888,6 +1105,8 @@ pub struct Client {
         return HashScanPage(cursor: next_cur, fields: fields)
     }
 
+    /// Incrementally scans scored members of the sorted set at `key` starting from `cursor`,
+    /// with optional glob `match_pat` and `count` hint (`ZSCAN`).
     pub fn zscan(
         &mut self,
         key: &str,
@@ -907,12 +1126,25 @@ pub struct Client {
 
     // --- Pub/Sub & Pattern Pub/Sub ---
 
+    /// Publishes `message` to `channel` (`PUBLISH`) and returns the number of clients that received it.
     pub fn publish(&mut self, channel: &str, message: &str) -> int fails str {
         let v = try self.cmd(&["PUBLISH", channel, message])
         return v.as_int() else 0
     }
 
     /// Subscribes this connection to one or more channels and reads the subscription confirmations.
+    ///
+    /// ```kraken
+    /// import "redis"
+    ///
+    /// fn read_one_update() fails str {
+    ///     let mut sub = try redis.connect("redis://127.0.0.1:6379")
+    ///     try sub.subscribe(&["updates"])
+    ///     let msg = try sub.next_message()
+    ///     print(msg.channel, msg.payload)
+    ///     try sub.unsubscribe(&["updates"])
+    /// }
+    /// ```
     pub fn subscribe(&mut self, channels: &[&str]) fails str {
         if channels.is_empty() { return }
         let mut args: [&str] = ["SUBSCRIBE"]
@@ -1313,11 +1545,25 @@ enum AcquireStep {
     Closed
 }
 
-/// Task-safe bounded Redis connection pool.
+/// Task-safe bounded Redis connection pool that reuses idle connections across concurrent tasks.
+///
+/// ```kraken
+/// import "redis"
+/// import { Config, Pool } from "redis"
+///
+/// fn main() fails str {
+///     let pool = Pool.new(Config.new("127.0.0.1", 6379u16), 4, 16)
+///     let pong = try pool.with_conn(|c| try c.ping())
+///     print(pong)
+///     pool.close_all()
+/// }
+/// ```
 pub struct Pool {
     config: Config
     inner: Mutex[PoolInner]
 
+    /// Creates a connection pool using `config`, keeping up to `max_idle` idle connections
+    /// and allowing at most `max_open` simultaneous active connections (`0` for unbounded).
     pub fn new(config: Config, max_idle: int, max_open: int) -> Pool {
         let mi = max_idle.max(0) as usize
         let mo = max_open > 0 ? max_open as usize : 0usize
@@ -1335,20 +1581,25 @@ pub struct Pool {
         )
     }
 
+    /// Parses a `redis://` or `rediss://` URL and creates a connection pool with `max_idle` and `max_open` limits.
     pub fn from_url(url: &str, max_idle: int, max_open: int) -> Pool fails str {
         let cfg = try Config.parse_url(url)
         return Pool.new(cfg, max_idle, max_open)
     }
 
+    /// Sets the maximum time in milliseconds that `acquire` waits when the pool is at `max_open` capacity.
     pub fn with_acquire_timeout(self, ms: int) -> Pool {
         self.inner.update(|p| { p.acquire_timeout_ms = ms })
         return self
     }
 
+    /// Returns a cloned handle sharing the same underlying pool state for use in another task.
     pub fn share(&self) -> Pool {
         return Pool(config: self.config.copy(), inner: self.inner.share())
     }
 
+    /// Borrows an idle connection or opens a new one, waiting up to the acquire timeout if at `max_open`.
+    /// Fails if the pool is closed or waiting times out.
     pub fn acquire(&self) -> Client fails str {
         let start_ns = clock.monotonic_ns()
         let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
@@ -1391,6 +1642,7 @@ pub struct Pool {
         }
     }
 
+    /// Returns `conn` to the pool for reuse, or closes it if broken, closed, or `max_idle` is full.
     pub fn release(&self, conn: Client) {
         if conn.is_closed() {
             conn.close()
@@ -1409,6 +1661,7 @@ pub struct Pool {
         })
     }
 
+    /// Marks the pool closed so future `acquire` calls fail, and closes all currently idle connections.
     pub fn close_all(&self) {
         self.inner.update(|p| {
             p.closed = true
@@ -1419,10 +1672,12 @@ pub struct Pool {
         })
     }
 
+    /// Returns the number of idle connections currently held by the pool.
     pub fn idle_count(&self) -> usize {
         return self.inner.with_lock(|p| p.idle.len())
     }
 
+    /// Returns a `PoolStats` snapshot of active, idle, total created, and configured pool limits.
     pub fn stats(&self) -> PoolStats {
         return self.inner.with_lock(
             |p| PoolStats(
@@ -1447,7 +1702,18 @@ pub struct Pool {
     }
 }
 
-/// Connects to Redis using a URL (`"redis://..."`, `"rediss://..."`) or `"host:port"`.
+/// Connects to Redis using a URL (`"redis://..."`, `"rediss://..."`) or bare `"host:port"`.
+///
+/// ```kraken
+/// import "redis"
+///
+/// fn main() fails str {
+///     let mut r = try redis.connect("127.0.0.1:6379")
+///     try r.set_ttl("token:abc", "valid", 3600)
+///     let val = try r.get("token:abc")
+///     print(val else "")
+/// }
+/// ```
 pub fn connect(addr: &str) -> Client fails str {
     let trimmed = addr.trim()
     if trimmed.starts_with("redis://") || trimmed.starts_with("rediss://") {
@@ -1462,6 +1728,17 @@ pub fn connect_to(host: &str, port: u16) -> Client fails str {
 }
 
 /// Creates a Redis connection pool from a URL or `"host:port"` with sensible defaults (`max_idle = 8`, `max_open = 16`).
+///
+/// ```kraken
+/// import "redis"
+///
+/// fn main() fails str {
+///     let p = try redis.pool("redis://127.0.0.1:6379")
+///     let val = try p.with_conn(|c| try c.get("counter"))
+///     print(val else "0")
+///     p.close_all()
+/// }
+/// ```
 pub fn pool(addr: &str) -> Pool fails str {
     return try pool_with(addr, 16)
 }

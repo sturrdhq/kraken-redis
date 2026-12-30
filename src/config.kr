@@ -1,6 +1,25 @@
 import { percent_decode } from "std/http"
 
-/// Connection settings for a Redis / Valkey client.
+/// Connection settings for a Redis or Valkey client.
+///
+/// Build a configuration directly with `Config.new` and its chained setters,
+/// or parse a connection URL with `Config.parse_url`.
+///
+/// ```kraken
+/// import "redis"
+/// import { Client, Config } from "redis"
+///
+/// fn connect_secure() -> Client fails str {
+///     let cfg = Config
+///         .new("cache.example.com", 6379u16)
+///         .with_auth("app", "secret")
+///         .with_db(1)
+///         .with_tls(true)
+///         .with_resp3(true)
+///         .with_timeout(5000)
+///     return try Client.connect_config(&cfg)
+/// }
+/// ```
 pub struct Config {
     pub host: str
     pub port: u16
@@ -13,6 +32,8 @@ pub struct Config {
     pub client_name: str?
     pub timeout_ms: int
 
+    /// Creates a plain TCP configuration for `host:port` using database `0`,
+    /// RESP2, and a 10,000 ms socket timeout.
     pub fn new(host: &str, port: u16) -> Config {
         return Config(
             host: host.copy(),
@@ -28,12 +49,14 @@ pub struct Config {
         )
     }
 
+    /// Sets the password sent with `AUTH` (or the `default` user in RESP3 `HELLO 3`).
     pub fn with_password(self, password: &str) -> Config {
         let mut next = self
         next.password = password.copy()
         return next
     }
 
+    /// Sets the ACL username and password used during connection authentication.
     pub fn with_auth(self, username: &str, password: &str) -> Config {
         let mut next = self
         next.username = username.copy()
@@ -41,26 +64,29 @@ pub struct Config {
         return next
     }
 
+    /// Selects the logical database index to switch to with `SELECT` on connect.
+    /// Negative values are clamped to `0`.
     pub fn with_db(self, db: int) -> Config {
         let mut next = self
         next.db = db.max(0)
         return next
     }
 
+    /// Enables or disables TLS for the connection.
     pub fn with_tls(self, enabled: bool) -> Config {
         let mut next = self
         next.use_tls = enabled
         return next
     }
 
-    /// Configures a custom PEM-encoded CA or server certificate for TLS connections.
+    /// Configures a custom PEM-encoded CA or server certificate for TLS verification.
     pub fn with_ca_pem(self, pem: &str) -> Config {
         let mut next = self
         next.ca_pem = pem.copy()
         return next
     }
 
-    /// Enables RESP3 negotiation via `HELLO 3` on connect.
+    /// Enables or disables RESP3 protocol negotiation via `HELLO 3` on connect.
     pub fn with_resp3(self, enabled: bool) -> Config {
         let mut next = self
         next.resp3 = enabled
@@ -74,13 +100,28 @@ pub struct Config {
         return next
     }
 
+    /// Sets the socket read and write timeout in milliseconds.
     pub fn with_timeout(self, ms: int) -> Config {
         let mut next = self
         next.timeout_ms = ms
         return next
     }
 
-    /// Parses `redis://[user:pass@]host[:port][/db][?protocol=3&client_name=...]` or `rediss://...` (TLS).
+    /// Parses a `redis://` or `rediss://` (TLS) connection URL into a `Config`.
+    ///
+    /// Supports `[user:pass@]host[:port][/db]` plus query parameters `protocol=2|3`
+    /// (or `resp=2|3`), `client_name`, and `timeout_ms`. Fails on invalid schemes,
+    /// ports, database indices, or unsupported protocol versions.
+    ///
+    /// ```kraken
+    /// import { Config } from "redis"
+    ///
+    /// fn load_config() -> Config fails str {
+    ///     return try Config.parse_url(
+    ///         "rediss://app:secret@cache.example.com:6379/2?protocol=3&timeout_ms=5000",
+    ///     )
+    /// }
+    /// ```
     pub fn parse_url(url: &str) -> Config fails str {
         let s = url.trim()
         let mut use_tls = false

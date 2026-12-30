@@ -1,16 +1,16 @@
-/// A single key-value pair inside a RESP3 map reply.
+/// A single key-value entry inside a RESP3 map reply (`Value.Map`).
 pub struct MapEntry {
     pub key: Value
     pub value: Value
 }
 
-/// A key/field and value pair used by `MSET`, `XADD`, and multi-field commands.
+/// A key or field paired with its string value for `MSET`, `XADD`, and other multi-field commands.
 pub struct FieldValue {
     pub field: str
     pub value: str
 }
 
-/// Convenience constructor for `FieldValue`.
+/// Constructs a `FieldValue` by copying `field` and `value`.
 pub fn kv(field: &str, value: &str) -> FieldValue {
     return FieldValue(field: field.copy(), value: value.copy())
 }
@@ -21,6 +21,7 @@ pub struct ZMember {
     pub score: float
 }
 
+/// Constructs a `ZMember` with the given member string and floating-point score.
 pub fn zmember(member: &str, score: float) -> ZMember {
     return ZMember(member: member.copy(), score: score)
 }
@@ -55,7 +56,8 @@ pub struct PopItem {
     pub value: str
 }
 
-/// A message delivered on a subscribed Pub/Sub channel or pattern (`PSUBSCRIBE`).
+/// A message delivered on a subscribed Pub/Sub channel or glob pattern (`PSUBSCRIBE`).
+/// `pattern` is set for pattern subscriptions and `none` for direct channel subscriptions.
 pub struct PubSubMessage {
     pub pattern: str?
     pub channel: str
@@ -71,7 +73,23 @@ pub struct PoolStats {
     pub max_idle: usize
 }
 
-/// Decoded RESP2 or RESP3 value returned by Redis / Valkey.
+/// Decoded RESP2 or RESP3 value returned by Redis or Valkey.
+///
+/// Use helper accessors like `as_str`, `as_int`, and `as_array`, or match
+/// variants directly with `when`.
+///
+/// ```kraken
+/// import "redis"
+///
+/// fn inspect_reply(client: &mut redis.Client) fails str {
+///     let val = try client.cmd(&["INCR", "hits"])
+///     when &val {
+///         Int(n) { print(n) }
+///         Null { print("missing") }
+///         _ { print(val.as_str() else "") }
+///     }
+/// }
+/// ```
 pub enum Value {
     Simple(str)
     Error(str)
@@ -87,6 +105,7 @@ pub enum Value {
     Push([Value])
     Map([MapEntry])
 
+    /// Returns `true` if this value is `Value.Null`.
     pub fn is_null(&self) -> bool {
         return when self {
             Null { true }
@@ -94,6 +113,7 @@ pub enum Value {
         }
     }
 
+    /// Returns `true` if this value is `Value.Error` or `Value.BlobError`.
     pub fn is_error(&self) -> bool {
         return when self {
             Error(_) | BlobError(_) { true }
@@ -101,6 +121,7 @@ pub enum Value {
         }
     }
 
+    /// Returns `true` if this value is the simple string `"OK"`.
     pub fn is_ok(&self) -> bool {
         return when self {
             Simple(s) { s == "OK" }
@@ -108,7 +129,8 @@ pub enum Value {
         }
     }
 
-    /// Returns the value as a UTF-8 string (for Simple, Bulk, VerbatimString, Int, Double, BigNumber).
+    /// Decodes the value as a UTF-8 string from `Simple`, `Bulk`, `VerbatimString`,
+    /// `Int`, `Double`, or `BigNumber`, returning `none` for other variants.
     pub fn as_str(&self) -> str? {
         return when self {
             Simple(s) { s.copy() }
@@ -164,6 +186,8 @@ pub enum Value {
         }
     }
 
+    /// Returns the boolean value from `Bool`, or converts `Int` (`0` is `false`, non-zero is `true`).
+    /// Returns `none` for other variants.
     pub fn as_bool(&self) -> bool? {
         return when self {
             Bool(b) { b }
@@ -172,6 +196,7 @@ pub enum Value {
         }
     }
 
+    /// Borrows the element slice of an `Array` or RESP3 `Push` reply, or returns `none` otherwise.
     pub fn as_array(&self) -> &[Value]? from self {
         return when self {
             Array(items) { items }
@@ -180,6 +205,7 @@ pub enum Value {
         }
     }
 
+    /// Borrows the key-value entries of a RESP3 `Map` reply, or returns `none` otherwise.
     pub fn as_map(&self) -> &[MapEntry]? from self {
         return when self {
             Map(entries) { entries }
@@ -232,6 +258,7 @@ pub fn encode_command_bytes(args: &[[u8]]) -> [u8] {
     return out
 }
 
+/// Appends the UTF-8 bytes of `text` to `out`.
 pub fn push_str_bytes(out: &mut [u8], text: &str) {
     for b in text.bytes() {
         out.push(b)
