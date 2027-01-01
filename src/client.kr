@@ -1,8 +1,7 @@
-import "std/clock"
 import "std/json"
 import "std/net"
 import "std/sync"
-import Mutex from "std/sync"
+import { Mutex, Receiver, Sender } from "std/sync"
 import "std/tls"
 
 enum Transport {
@@ -43,36 +42,54 @@ enum Transport {
 pub struct Pipeline {
     wire: [u8]
     count: usize
+    /// What its commands do to the connection, see `Client.is_changed` and `Client.in_transaction`.
+    is_changed: bool
+    in_transaction: bool?
 
     /// Creates an empty command pipeline.
     pub fn new() -> Pipeline {
-        return Pipeline(wire: [], count: 0)
+        return Pipeline(wire: [], count: 0, is_changed: false, in_transaction: none)
     }
 
     /// Appends a command to the pipeline batch.
     pub fn cmd(&mut self, args: &[&str]) {
-        let encoded = encode_command(args)
-        for b in &encoded {
-            self.wire.push(b)
+        // Without a name there would be no answer, and the pipeline would wait for one.
+        if args.is_empty() { return }
+        when effect_of(args[0]) {
+            Begins { self.in_transaction = true }
+            Ends { self.in_transaction = false }
+            Changes { self.is_changed = true }
+            Nothing {}
         }
+        push_command(&mut self.wire, args)
         self.count += 1
     }
 
     /// Appends a command from owned strings to the pipeline batch.
     pub fn cmd_owned(&mut self, args: &[str]) {
-        let encoded = encode_command_owned(args)
-        for b in &encoded {
-            self.wire.push(b)
+        // Without a name there would be no answer, and the pipeline would wait for one.
+        if args.is_empty() { return }
+        when effect_of(&args[0]) {
+            Begins { self.in_transaction = true }
+            Ends { self.in_transaction = false }
+            Changes { self.is_changed = true }
+            Nothing {}
         }
+        push_command_owned(&mut self.wire, args)
         self.count += 1
     }
 
     /// Appends a binary-safe command to the pipeline batch.
     pub fn cmd_bytes(&mut self, args: &[[u8]]) {
-        let encoded = encode_command_bytes(args)
-        for b in &encoded {
-            self.wire.push(b)
+        // Without a name there would be no answer, and the pipeline would wait for one.
+        if args.is_empty() { return }
+        when effect_of(args[0].text() else "") {
+            Begins { self.in_transaction = true }
+            Ends { self.in_transaction = false }
+            Changes { self.is_changed = true }
+            Nothing {}
         }
+        push_command_bytes(&mut self.wire, args)
         self.count += 1
     }
 
@@ -90,6 +107,8 @@ pub struct Pipeline {
     pub fn clear(&mut self) {
         self.wire.clear()
         self.count = 0
+        self.is_changed = false
+        self.in_transaction = none
     }
 }
 
@@ -116,6 +135,10 @@ pub struct Client {
     pos: usize
     pub timeout_ms: int
     is_broken: bool
+    /// Between `MULTI` or `WATCH` and their end.
+    in_transaction: bool
+    /// It isn't as the pool made it: it has subscribed to something, or has another database or user.
+    is_changed: bool
 
     /// Connects to a plain TCP Redis server at `host:port`.
     pub fn connect(host: &str, port: u16) -> Client fails str {
@@ -149,6 +172,8 @@ pub struct Client {
             pos: 0,
             timeout_ms: cfg.timeout_ms,
             is_broken: false,
+            in_transaction: false,
+            is_changed: false,
         )
 
         if cfg.resp3 {
@@ -174,6 +199,7 @@ pub struct Client {
                 let _ = try client.cmd(&["CLIENT", "SETNAME", name])
             }
         }
+        client.is_changed = false
         return client
     }
 
@@ -195,26 +221,29 @@ pub struct Client {
     /// Sends a raw Redis command and returns the decoded RESP `Value`.
     /// Fails if Redis returns an error or RESP3 blob error reply.
     pub fn cmd(&mut self, args: &[&str]) -> Value fails str {
+        if args.is_empty() { fail str("a command needs a name") }
+        self.note_state(args[0])
         let wire = encode_command(args)
         try self.send_raw(&wire)
-        let reply = try self.read_value()
-        return try check_error(reply)
+        return try check_error(try self.read_reply())
     }
 
     /// Sends a raw Redis command from owned strings and returns the decoded RESP `Value`.
     pub fn cmd_owned(&mut self, args: &[str]) -> Value fails str {
+        if args.is_empty() { fail str("a command needs a name") }
+        self.note_state(&args[0])
         let wire = encode_command_owned(args)
         try self.send_raw(&wire)
-        let reply = try self.read_value()
-        return try check_error(reply)
+        return try check_error(try self.read_reply())
     }
 
     /// Sends a raw binary-safe Redis command and returns the decoded RESP `Value`.
     pub fn cmd_bytes(&mut self, args: &[[u8]]) -> Value fails str {
+        if args.is_empty() { fail str("a command needs a name") }
+        self.note_state(args[0].text() else "")
         let wire = encode_command_bytes(args)
         try self.send_raw(&wire)
-        let reply = try self.read_value()
-        return try check_error(reply)
+        return try check_error(try self.read_reply())
     }
 
     /// Sends all queued commands in `pipe` in one write and reads every reply in order.
@@ -223,12 +252,14 @@ pub struct Client {
         if pipe.is_empty() {
             return []
         }
+        if pipe.is_changed { self.is_changed = true }
+        if let open = pipe.in_transaction { self.in_transaction = open }
         try self.send_raw(&pipe.wire)
         let mut replies: [Value] = []
         replies.reserve(pipe.count)
         let mut i = 0usize
         while i < pipe.count {
-            replies.push(try self.read_value())
+            replies.push(try self.read_reply())
             i += 1
         }
         return replies
@@ -286,8 +317,7 @@ pub struct Client {
     /// returning `none` if the key does not exist.
     pub fn getdel(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["GETDEL", key])
-        if v.is_null() { return none }
-        return v.as_str()
+        return try text_or_none(&v, "GETDEL")
     }
 
     /// Stores string `value` at `key` (`SET`).
@@ -435,11 +465,7 @@ pub struct Client {
         let mut out: [str?] = []
         out.reserve(items.len())
         for item in items {
-            if item.is_null() {
-                out.push(none)
-            } else {
-                out.push(item.as_str())
-            }
+            out.push(try text_or_none(item, "MGET"))
         }
         return out
     }
@@ -549,8 +575,7 @@ pub struct Client {
     /// Returns the value of `field` in the hash at `key` (`HGET`), or `none` if missing.
     pub fn hget(&mut self, key: &str, field: &str) -> str? fails str {
         let v = try self.cmd(&["HGET", key, field])
-        if v.is_null() { return none }
-        return v.as_str()
+        return try text_or_none(&v, "HGET")
     }
 
     /// Fetches multiple fields from the hash at `key` (`HMGET`), returning `none` for missing fields.
@@ -563,7 +588,7 @@ pub struct Client {
         let mut out: [str?] = []
         out.reserve(items.len())
         for item in items {
-            if item.is_null() { out.push(none) } else { out.push(item.as_str()) }
+            out.push(try text_or_none(item, "HMGET"))
         }
         return out
     }
@@ -622,15 +647,13 @@ pub struct Client {
     /// Removes and returns the first element of the list at `key` (`LPOP`), or `none` if empty.
     pub fn lpop(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["LPOP", key])
-        if v.is_null() { return none }
-        return v.as_str()
+        return try text_or_none(&v, "LPOP")
     }
 
     /// Removes and returns the last element of the list at `key` (`RPOP`), or `none` if empty.
     pub fn rpop(&mut self, key: &str) -> str? fails str {
         let v = try self.cmd(&["RPOP", key])
-        if v.is_null() { return none }
-        return v.as_str()
+        return try text_or_none(&v, "RPOP")
     }
 
     /// Blocks up to `timeout_secs` seconds (`0` to wait indefinitely) to pop from the head
@@ -645,18 +668,31 @@ pub struct Client {
         return try self.blocking_pop("BRPOP", keys, timeout_secs)
     }
 
+    /// A command that the server answers only after up to `block_ms`, or after any time if that is 0. Without the longer
+    /// limit, the connection would give up before the server does.
+    fn cmd_blocking(&mut self, args: &[str], block_ms: int) -> Value fails str {
+        let usual = self.timeout_ms
+        if usual >= 0 { self.timeout_ms = block_ms > 0 ? usual + block_ms : -1 }
+        let reply = self.cmd_owned(args) else err {
+            self.timeout_ms = usual
+            fail err
+        }
+        self.timeout_ms = usual
+        return reply
+    }
+
     fn blocking_pop(&mut self, op: &str, keys: &[&str], timeout_secs: int) -> PopItem? fails str {
         if keys.is_empty() { return none }
         let mut args: [str] = [op.copy()]
         for k in keys { args.push(k.copy()) }
         args.push(f"{timeout_secs}")
-        let v = try self.cmd_owned(&args)
+        let v = try self.cmd_blocking(&args, timeout_secs.min(1000000000) * 1000)
         if v.is_null() { return none }
         let items = v.as_array() else { fail f"expected array reply from {op}" }
         if items.len() < 2 { return none }
         return PopItem(
-            key: items[0].as_str() else str(""),
-            value: items[1].as_str() else str(""),
+            key: try text_of(&items[0], op),
+            value: try text_of(&items[1], op),
         )
     }
 
@@ -1015,7 +1051,11 @@ pub struct Client {
         args.push(str("STREAMS"))
         args.push(stream.copy())
         args.push(last_id.copy())
-        let v = try self.cmd_owned(&args)
+        let v = if let b = block_ms {
+            try self.cmd_blocking(&args, b)
+        } else {
+            try self.cmd_owned(&args)
+        }
         if v.is_null() {
             return []
         }
@@ -1147,13 +1187,14 @@ pub struct Client {
     /// ```
     pub fn subscribe(&mut self, channels: &[&str]) fails str {
         if channels.is_empty() { return }
+        self.is_changed = true
         let mut args: [&str] = ["SUBSCRIBE"]
         for ch in channels { args.push(ch) }
         let wire = encode_command(&args)
         try self.send_raw(&wire)
         let mut i = 0usize
         while i < channels.len() {
-            let _ = try check_error(try self.read_value())
+            let _ = try check_error(try self.read_reply())
             i += 1
         }
     }
@@ -1167,7 +1208,7 @@ pub struct Client {
         let count = channels.is_empty() ? 1usize : channels.len()
         let mut i = 0usize
         while i < count {
-            let _ = try check_error(try self.read_value())
+            let _ = try check_error(try self.read_reply())
             i += 1
         }
     }
@@ -1175,13 +1216,14 @@ pub struct Client {
     /// Subscribes to glob channel patterns (`PSUBSCRIBE`) and reads confirmations.
     pub fn psubscribe(&mut self, patterns: &[&str]) fails str {
         if patterns.is_empty() { return }
+        self.is_changed = true
         let mut args: [&str] = ["PSUBSCRIBE"]
         for pat in patterns { args.push(pat) }
         let wire = encode_command(&args)
         try self.send_raw(&wire)
         let mut i = 0usize
         while i < patterns.len() {
-            let _ = try check_error(try self.read_value())
+            let _ = try check_error(try self.read_reply())
             i += 1
         }
     }
@@ -1195,7 +1237,7 @@ pub struct Client {
         let count = patterns.is_empty() ? 1usize : patterns.len()
         let mut i = 0usize
         while i < count {
-            let _ = try check_error(try self.read_value())
+            let _ = try check_error(try self.read_reply())
             i += 1
         }
     }
@@ -1203,19 +1245,21 @@ pub struct Client {
     /// Blocks until the next published message arrives on a subscribed (`SUBSCRIBE` or `PSUBSCRIBE`) connection.
     pub fn next_message(&mut self) -> PubSubMessage fails str {
         while true {
-            let val = try check_error(try self.read_value())
+            // No message in time is no failure: nothing of one has been read yet, so the next call can go on waiting.
+            if self.buf.len() == self.pos { try self.wait_for_data() }
+            let val = try check_error(try self.read_reply())
             if let items = val.as_array() {
                 if items.len() >= 3 {
                     let kind = items[0].as_str() else ""
                     if kind == "message" {
-                        let ch = items[1].as_str() else ""
-                        let body = items[2].as_str() else ""
+                        let ch = try text_of(&items[1], "SUBSCRIBE")
+                        let body = try text_of(&items[2], "SUBSCRIBE")
                         return PubSubMessage(pattern: none, channel: ch, payload: body)
                     }
                     if kind == "pmessage" && items.len() >= 4 {
-                        let pat = items[1].as_str() else ""
-                        let ch = items[2].as_str() else ""
-                        let body = items[3].as_str() else ""
+                        let pat = try text_of(&items[1], "PSUBSCRIBE")
+                        let ch = try text_of(&items[2], "PSUBSCRIBE")
+                        let body = try text_of(&items[3], "PSUBSCRIBE")
                         return PubSubMessage(pattern: pat, channel: ch, payload: body)
                     }
                 }
@@ -1225,14 +1269,59 @@ pub struct Client {
 
     // --- Streaming RESP2 / RESP3 Reader ---
 
+    /// Remembers what a command changes at the connection, so that the pool knows if it can use it again.
+    fn note_state(&mut self, name: &str) {
+        when effect_of(name) {
+            Begins { self.in_transaction = true }
+            Ends { self.in_transaction = false }
+            Changes { self.is_changed = true }
+            Nothing {}
+        }
+    }
+
+    /// Whether the pool can give this connection to somebody else.
+    fn is_clean(&self) -> bool {
+        return !self.is_broken && !self.in_transaction && !self.is_changed
+    }
+
+    /// Whether the server has ended this connection while nobody used it. An idle one has nothing to read, so anything
+    /// that is there is the end, or an answer that belongs to nobody.
+    fn is_stale(&self) -> bool {
+        if self.buf.len() > self.pos { return true }
+        let mut is_ready = true
+        when &self.io {
+            Plain(s) { s.wait(0) else _ { is_ready = false } }
+            Tls(s) { s.wait(0) else _ { is_ready = false } }
+        }
+        return is_ready
+    }
+
+    /// Reads the answer to a command. If that fails halfway, for example after a timeout, the rest can still come later. The
+    /// next command would take it for its own answer, so the connection can't be used any more.
+    fn read_reply(&mut self) -> Value fails str {
+        while true {
+            let value = self.read_value(0) else err {
+                self.is_broken = true
+                fail err
+            }
+            // With RESP3, the server can send news between two answers.
+            if value.is_push() && !self.is_changed { continue }
+            return value
+        }
+    }
+
     fn send_raw(&mut self, data: &[u8]) fails str {
+        if self.is_broken {
+            fail str("this connection to Redis has failed before, so make a new one")
+        }
         self.io.write_all(data, self.timeout_ms) else err {
             self.is_broken = true
             fail err
         }
     }
 
-    fn read_value(&mut self) -> Value fails str {
+    fn read_value(&mut self, depth: int) -> Value fails str {
+        if depth > MOST_LEVELS { fail str("a RESP value has too many levels") }
         let line = try self.read_crlf_line()
         if line.is_empty() {
             fail str("empty RESP frame")
@@ -1318,10 +1407,10 @@ pub struct Client {
                 return Value.Null
             }
             let mut items: [Value] = []
-            items.reserve(count as usize)
+            items.reserve(count.min(MOST_RESERVED) as usize)
             let mut i = 0
             while i < count {
-                items.push(try self.read_value())
+                items.push(try self.read_value(depth + 1))
                 i += 1
             }
             return Value.Array(items)
@@ -1332,10 +1421,10 @@ pub struct Client {
                 return Value.Null
             }
             let mut items: [Value] = []
-            items.reserve(count as usize)
+            items.reserve(count.min(MOST_RESERVED) as usize)
             let mut i = 0
             while i < count {
-                items.push(try self.read_value())
+                items.push(try self.read_value(depth + 1))
                 i += 1
             }
             return Value.Push(items)
@@ -1346,11 +1435,11 @@ pub struct Client {
                 return Value.Null
             }
             let mut entries: [MapEntry] = []
-            entries.reserve(count as usize)
+            entries.reserve(count.min(MOST_RESERVED) as usize)
             let mut i = 0
             while i < count {
-                let k = try self.read_value()
-                let v = try self.read_value()
+                let k = try self.read_value(depth + 1)
+                let v = try self.read_value(depth + 1)
                 entries.push(MapEntry(key: k, value: v))
                 i += 1
             }
@@ -1358,6 +1447,16 @@ pub struct Client {
         }
 
         fail f"unsupported RESP type prefix byte {prefix}"
+    }
+
+    fn wait_for_data(&mut self) fails str {
+        if self.is_broken {
+            fail str("this connection to Redis has failed before, so make a new one")
+        }
+        when &self.io {
+            Plain(s) { try s.wait(self.timeout_ms) }
+            Tls(s) { try s.wait(self.timeout_ms) }
+        }
     }
 
     fn refill(&mut self) fails str {
@@ -1381,22 +1480,18 @@ pub struct Client {
     }
 
     fn read_crlf_line(&mut self) -> [u8] fails str {
+        // Where no end has been found yet, so that a long line isn't searched again from its start.
+        let mut seen = 0usize
         while true {
-            let mut i = self.pos
-            while i + 1 < self.buf.len() {
-                if self.buf[i] == '\r' && self.buf[i + 1] == '\n' {
-                    let mut out: [u8] = []
-                    out.reserve(i - self.pos)
-                    let mut k = self.pos
-                    while k < i {
-                        out.push(self.buf[k])
-                        k += 1
-                    }
-                    self.pos = i + 2
-                    return out
-                }
-                i += 1
+            if let at = self.buf[self.pos + seen..].index_of("\r\n") {
+                let end = self.pos + seen + at
+                let out = self.buf[self.pos..end].copy()
+                self.pos = end + 2
+                return out
             }
+            let waiting = self.buf.len() - self.pos
+            if waiting > MOST_LINE { fail str("a RESP line is too long") }
+            seen = waiting.saturating_sub(1)
             try self.refill()
         }
     }
@@ -1405,15 +1500,54 @@ pub struct Client {
         while self.buf.len() - self.pos < n {
             try self.refill()
         }
-        let mut out: [u8] = []
-        out.reserve(n)
-        let mut i = 0usize
-        while i < n {
-            out.push(self.buf[self.pos + i])
-            i += 1
-        }
+        let out = self.buf[self.pos..self.pos + n].copy()
         self.pos += n
         return out
+    }
+}
+
+/// Lists in lists in a reply. A server that isn't one could otherwise fill the whole stack.
+const MOST_LEVELS: int = 200
+/// A reply says how many values come. Only so many get memory before they are there.
+const MOST_RESERVED: int = 4096
+const MOST_LINE: usize = 1048576
+
+/// What a command leaves behind at its connection.
+enum Effect {
+    /// A transaction begins, or keys are watched for one.
+    Begins
+    Ends
+    /// The connection isn't the same for the next user.
+    Changes
+    Nothing
+}
+
+fn effect_of(name: &str) -> Effect {
+    // Nearly all commands are shorter or begin with another letter, so only few get a copy in upper case.
+    let first = name.byte(0) else { return Effect.Nothing }
+    let upper = first & 0xDFu8
+    if upper != 'M' &&
+        upper != 'W' &&
+        upper != 'E' &&
+        upper != 'D' &&
+        upper != 'U' &&
+        upper != 'S' &&
+        upper != 'A' &&
+        upper != 'H' &&
+        upper != 'C' &&
+        upper != 'P' &&
+        upper != 'R'
+    {
+        return Effect.Nothing
+    }
+    return when name.to_upper() {
+        "MULTI" | "WATCH" { Effect.Begins }
+        "EXEC" | "DISCARD" | "UNWATCH" { Effect.Ends }
+        "SELECT" | "AUTH" | "HELLO" | "CLIENT" | "MONITOR" | "SUBSCRIBE" | "PSUBSCRIBE" |
+            "SSUBSCRIBE" | "READONLY" | "RESET" {
+            Effect.Changes
+        }
+        _ { Effect.Nothing }
     }
 }
 
@@ -1426,14 +1560,24 @@ fn check_error(val: Value) -> Value fails str {
     return val
 }
 
+/// The text of a reply. One that isn't UTF-8 is an error: as `none` or an empty text, it would look as if nothing was there.
+fn text_of(v: &Value, op: &str) -> str fails str {
+    return v.as_str() else {
+        fail f"the reply to {op} isn't valid UTF-8 text: read it with `cmd` and `as_bytes`"
+    }
+}
+
+fn text_or_none(v: &Value, op: &str) -> str? fails str {
+    if v.is_null() { return none }
+    return try text_of(v, op)
+}
+
 fn value_to_str_list(v: &Value, op: &str) -> [str] fails str {
     let items = v.as_array() else { fail f"expected array reply from {op}" }
     let mut out: [str] = []
     out.reserve(items.len())
     for item in items {
-        if let text = item.as_str() {
-            out.push(text)
-        }
+        out.push(try text_of(item, op))
     }
     return out
 }
@@ -1444,16 +1588,16 @@ fn value_to_str_map(v: &Value, op: &str) -> [str: str] fails str {
         Array(items) {
             let mut i = 0usize
             while i + 1 < items.len() {
-                let k = items[i].as_str() else ""
-                let val = items[i + 1].as_str() else ""
+                let k = try text_of(&items[i], op)
+                let val = try text_of(&items[i + 1], op)
                 out[k] = val
                 i += 2
             }
         }
         Map(entries) {
             for entry in entries {
-                let k = entry.key.as_str() else ""
-                let val = entry.value.as_str() else ""
+                let k = try text_of(&entry.key, op)
+                let val = try text_of(&entry.value, op)
                 out[k] = val
             }
         }
@@ -1471,7 +1615,7 @@ fn value_to_zmembers(v: &Value, op: &str) -> [ZMember] fails str {
         for pair_val in items {
             if let pair = pair_val.as_array() {
                 if pair.len() >= 2 {
-                    let member = pair[0].as_str() else ""
+                    let member = try text_of(&pair[0], op)
                     let score = pair[1].as_float() else 0.0
                     out.push(ZMember(member: member, score: score))
                 }
@@ -1481,7 +1625,7 @@ fn value_to_zmembers(v: &Value, op: &str) -> [ZMember] fails str {
     }
     let mut i = 0usize
     while i + 1 < items.len() {
-        let member = items[i].as_str() else ""
+        let member = try text_of(&items[i], op)
         let score = items[i + 1].as_float() else 0.0
         out.push(ZMember(member: member, score: score))
         i += 2
@@ -1515,15 +1659,8 @@ fn append_scan_opts(args: &mut [str], match_pat: str?, count: int?) {
 }
 
 fn bytes_tail_text(data: &[u8], start: usize) -> str fails str {
-    let mut sub: [u8] = []
-    sub.reserve(data.len() - start)
-    let mut i = start
-    while i < data.len() {
-        sub.push(data[i])
-        i += 1
-    }
-    let t = sub.text() else { fail str("RESP header line is not valid UTF-8") }
-    return t.copy()
+    let text = data[start..].text() else { fail str("RESP header line is not valid UTF-8") }
+    return text.copy()
 }
 
 // --- Connection Pool ---
@@ -1534,14 +1671,20 @@ struct PoolInner {
     total_created: int
     max_idle: usize
     max_open: usize
+    /// Gives a place back to whoever waits for one. `none` without a limit, and after the pool has been closed.
+    places: Sender[bool]?
     acquire_timeout_ms: int
     closed: bool
+
+    fn give_back(&mut self) {
+        self.active = self.active.saturating_sub(1)
+        if let places = &self.places { places.try_send(true) else _ {} }
+    }
 }
 
 enum AcquireStep {
     Reuse(Client)
     Create
-    Wait
     Closed
 }
 
@@ -1561,20 +1704,32 @@ enum AcquireStep {
 pub struct Pool {
     config: Config
     inner: Mutex[PoolInner]
+    /// One `true` for each connection that can still be opened or used. `none` without a limit.
+    free_places: Receiver[bool]?
 
     /// Creates a connection pool using `config`, keeping up to `max_idle` idle connections
     /// and allowing at most `max_open` simultaneous active connections (`0` for unbounded).
     pub fn new(config: Config, max_idle: int, max_open: int) -> Pool {
         let mi = max_idle.max(0) as usize
         let mo = max_open > 0 ? max_open as usize : 0usize
+        let mut places: Sender[bool]? = none
+        let mut free_places: Receiver[bool]? = none
+        if mo > 0 {
+            let all = sync.channel[bool](mo)
+            for _ in 0..mo { all.sender.send(true) }
+            places = all.sender
+            free_places = all.receiver
+        }
         return Pool(
             config: config,
+            free_places: free_places,
             inner: sync.mutex(PoolInner(
                 idle: [],
                 active: 0,
                 total_created: 0,
                 max_idle: mi,
                 max_open: mo,
+                places: places,
                 acquire_timeout_ms: 10000,
                 closed: false,
             )),
@@ -1595,44 +1750,44 @@ pub struct Pool {
 
     /// Returns a cloned handle sharing the same underlying pool state for use in another task.
     pub fn share(&self) -> Pool {
-        return Pool(config: self.config.copy(), inner: self.inner.share())
+        let mut free_places: Receiver[bool]? = none
+        if let places = &self.free_places { free_places = places.share() }
+        return Pool(config: self.config.copy(), inner: self.inner.share(), free_places: free_places)
     }
 
     /// Borrows an idle connection or opens a new one, waiting up to the acquire timeout if at `max_open`.
     /// Fails if the pool is closed or waiting times out.
     pub fn acquire(&self) -> Client fails str {
-        let start_ns = clock.monotonic_ns()
-        let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
-
+        if let places = &self.free_places {
+            let timeout_ms = self.inner.with_lock(|p| p.acquire_timeout_ms)
+            let _ = places.recv_timeout(timeout_ms) else err {
+                when err {
+                    NoSender { fail str("Redis connection pool is closed") }
+                    _ { fail str("Redis connection pool acquire timed out") }
+                }
+            }
+        }
         while true {
             let step = self.inner.with_lock(|p| {
                 if p.closed { return AcquireStep.Closed }
-                if p.max_open > 0 && p.active >= p.max_open {
-                    return AcquireStep.Wait
-                }
-                p.active += 1
                 if let conn = p.idle.pop() {
+                    p.active += 1
                     return AcquireStep.Reuse(conn)
                 }
+                p.active += 1
                 return AcquireStep.Create
             })
 
             when step {
                 Closed { fail str("Redis connection pool is closed") }
-                Wait {
-                    if timeout_ms >= 0 &&
-                        (clock.monotonic_ns() - start_ns) >= timeout_ms * 1000000
-                    {
-                        fail str("Redis connection pool acquire timed out")
-                    }
-                    sync.sleep_ms(5)
+                Reuse(conn) {
+                    if !conn.is_stale() { return conn }
+                    // The server ends connections that nobody uses for long. The next round takes another one.
+                    self.inner.update(|p| { p.active = p.active.saturating_sub(1) })
                 }
-                Reuse(conn) { return conn }
                 Create {
                     let conn = Client.connect_config(&self.config) else err {
-                        self.inner.update(|p| {
-                            if p.active > 0 { p.active -= 1 }
-                        })
+                        self.inner.update(|p| { p.give_back() })
                         fail err
                     }
                     self.inner.update(|p| { p.total_created += 1 })
@@ -1644,20 +1799,16 @@ pub struct Pool {
 
     /// Returns `conn` to the pool for reuse, or closes it if broken, closed, or `max_idle` is full.
     pub fn release(&self, conn: Client) {
-        if conn.is_closed() {
+        // One inside of a transaction, with a subscription or with another database would surprise the next user.
+        if !conn.is_clean() {
             conn.close()
-            self.inner.update(|p| {
-                if p.active > 0 { p.active -= 1 }
-            })
+            self.inner.update(|p| { p.give_back() })
             return
         }
         self.inner.update_with(conn, |p, c| {
-            if p.active > 0 { p.active -= 1 }
-            if !p.closed && p.idle.len() < p.max_idle {
-                p.idle.push(c)
-            } else {
-                c.close()
-            }
+            // One too many just goes away. A goodbye to the server would keep everybody waiting here.
+            if !p.closed && p.idle.len() < p.max_idle { p.idle.push(c) }
+            p.give_back()
         })
     }
 
@@ -1665,6 +1816,8 @@ pub struct Pool {
     pub fn close_all(&self) {
         self.inner.update(|p| {
             p.closed = true
+            // Everyone who waits for a place hears of it now.
+            p.places = none
             while true {
                 let c = p.idle.pop() else { break }
                 c.close()

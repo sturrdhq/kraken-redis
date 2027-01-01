@@ -132,7 +132,8 @@ pub struct Config {
         } else if let stripped = s.strip_prefix("redis://") {
             rest = stripped
         } else {
-            fail f"invalid Redis URL '{url}' (expected redis:// or rediss://)"
+            // Without the address itself, because it can have a password in it and errors end up in logs.
+            fail str("invalid Redis URL: it has to start with redis:// or rediss://")
         }
 
         let mut query: &str = ""
@@ -145,7 +146,7 @@ pub struct Config {
         let mut username: str? = none
         let mut password: str? = none
         let mut host_and_path = before_q
-        if let at = before_q.find("@") {
+        if let at = last_index(before_q, "@") {
             let auth = before_q.slice(0, at) else ""
             host_and_path = before_q.slice(at + 1, before_q.len()) else ""
             if let colon = auth.find(":") {
@@ -177,8 +178,23 @@ pub struct Config {
 
         let mut host: &str = host_port
         let mut port: u16 = 6379u16
-        if let colon = host_port.find(":") {
+        // An address of IPv6 has colons itself, and stands in brackets: `[::1]:6379`.
+        let mut colon_at = host_port.find(":")
+        if host_port.starts_with("[") {
+            let end = host_port.find("]") else {
+                fail str("missing ] in the host of the Redis URL")
+            }
+            host = host_port.slice(1, end) else ""
+            let after = host_port.slice(end + 1, host_port.len()) else ""
+            if !after.is_empty() && !after.starts_with(":") {
+                fail str("expected a port after ] in the Redis URL")
+            }
+            colon_at = none
+            if !after.is_empty() { colon_at = end + 1 }
+        } else if let colon = colon_at {
             host = host_port.slice(0, colon) else ""
+        }
+        if let colon = colon_at {
             let port_str = host_port.slice(colon + 1, host_port.len()) else ""
             let parsed = port_str.parse_int() else { fail f"invalid port '{port_str}'" }
             if parsed < 1 || parsed > 65535 {
@@ -188,7 +204,7 @@ pub struct Config {
         }
 
         if host.is_empty() {
-            fail f"missing host in Redis URL '{url}'"
+            fail str("missing host in Redis URL")
         }
 
         let mut resp3 = false
@@ -229,5 +245,16 @@ pub struct Config {
             client_name: client_name,
             timeout_ms: timeout_ms,
         )
+    }
+}
+
+/// Where `part` stands for the last time. A password can have an `@` in it, the host can't.
+fn last_index(text: &str, part: &str) -> usize? {
+    let mut last: usize? = none
+    let mut from_here = 0usize
+    while true {
+        let at = (text.slice(from_here, text.len()) else "").find(part) else { return last }
+        last = from_here + at
+        from_here += at + part.len()
     }
 }

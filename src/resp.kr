@@ -122,6 +122,14 @@ pub enum Value {
     }
 
     /// Returns `true` if this value is the simple string `"OK"`.
+    /// Returns `true` for news that the server sends by itself with RESP3, such as a message of a channel.
+    pub fn is_push(&self) -> bool {
+        return when self {
+            Push(_) { true }
+            _ { false }
+        }
+    }
+
     pub fn is_ok(&self) -> bool {
         return when self {
             Simple(s) { s == "OK" }
@@ -218,49 +226,54 @@ pub enum Value {
 pub fn encode_command(args: &[&str]) -> [u8] {
     let mut out: [u8] = []
     out.reserve(args.len() * 16 + 16)
-    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
-    for arg in args {
-        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
-        push_str_bytes(&mut out, arg)
-        out.push('\r')
-        out.push('\n')
-    }
+    push_command(&mut out, args)
     return out
+}
+
+fn push_command(out: &mut [u8], args: &[&str]) {
+    out.extend(f"*{args.len()}\r\n".bytes())
+    for arg in args {
+        out.extend(f"${arg.len()}\r\n".bytes())
+        out.extend(arg.bytes())
+        out.extend("\r\n".bytes())
+    }
 }
 
 /// Encodes a Redis command from owned string arguments as a RESP array of bulk strings.
 pub fn encode_command_owned(args: &[str]) -> [u8] {
     let mut out: [u8] = []
     out.reserve(args.len() * 16 + 16)
-    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
-    for arg in args {
-        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
-        push_str_bytes(&mut out, arg)
-        out.push('\r')
-        out.push('\n')
-    }
+    push_command_owned(&mut out, args)
     return out
+}
+
+fn push_command_owned(out: &mut [u8], args: &[str]) {
+    out.extend(f"*{args.len()}\r\n".bytes())
+    for arg in args {
+        out.extend(f"${arg.len()}\r\n".bytes())
+        out.extend(arg.bytes())
+        out.extend("\r\n".bytes())
+    }
 }
 
 /// Encodes a binary-safe Redis command from raw byte slices.
 pub fn encode_command_bytes(args: &[[u8]]) -> [u8] {
     let mut out: [u8] = []
     out.reserve(args.len() * 16 + 16)
-    push_str_bytes(&mut out, &f"*{args.len()}\r\n")
-    for arg in args {
-        push_str_bytes(&mut out, &f"${arg.len()}\r\n")
-        for b in arg {
-            out.push(b)
-        }
-        out.push('\r')
-        out.push('\n')
-    }
+    push_command_bytes(&mut out, args)
     return out
+}
+
+fn push_command_bytes(out: &mut [u8], args: &[[u8]]) {
+    out.extend(f"*{args.len()}\r\n".bytes())
+    for arg in args {
+        out.extend(f"${arg.len()}\r\n".bytes())
+        out.extend(arg)
+        out.extend("\r\n".bytes())
+    }
 }
 
 /// Appends the UTF-8 bytes of `text` to `out`.
 pub fn push_str_bytes(out: &mut [u8], text: &str) {
-    for b in text.bytes() {
-        out.push(b)
-    }
+    out.extend(text.bytes())
 }

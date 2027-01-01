@@ -1595,3 +1595,251 @@ test "everyday API: redis.pool and pool.with_conn auto-release connections" {
     assert(p.stats().active == 0 && p.stats().idle == 1)
     p.close_all()
 }
+
+/// Answers each command with the next of `answers`, in two halves if it has a `|` in it. It waits 400 ms between them.
+fn answers(answers: [str]) -> u16 {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else _ { return 0u16 }
+    let port = listener.port()
+    sync.spawn(|| {
+        while true {
+            let mut stream = listener.accept(3000) else _ { return }
+            let mut buf: [u8] = []
+            let mut pos = 0usize
+            for answer in &answers {
+                let _ = read_mock_cmd(&mut stream, &mut buf, &mut pos) else { break }
+                let mut is_second = false
+                for part in answer.split("|") {
+                    if is_second { sync.sleep_ms(400) }
+                    stream.write_all(part.bytes(), 3000) else _ { break }
+                    is_second = true
+                }
+            }
+        }
+    })
+    return port
+}
+
+test "after a timeout, a late answer isn't taken for the next one" {
+    let port = answers([str("$3\r\n|one\r\n"), str("$3\r\ntwo\r\n")])
+    let cfg = redis.Config.new("127.0.0.1", port).with_timeout(100)
+    let mut c = redis.Client.connect_config(&cfg) else err {
+        assert(false, err)
+        return
+    }
+    let first = c.get("a") else err { err }
+    let first_error = first else str("none")
+    assert(first_error.contains("time"), first_error)
+    assert(c.is_closed())
+    sync.sleep_ms(500)
+    let second = c.get("b") else err { err }
+    let second_error = second else str("none")
+    assert(second_error.contains("make a new one"), second_error)
+}
+
+test "a value that isn't text is an error, not a missing value" {
+    let port = spawn_single_mock(|stream| {
+        let mut s = stream
+        let mut buf: [u8] = []
+        let mut pos = 0usize
+        while let_answer(&mut s, &mut buf, &mut pos) {}
+    })
+    let mut c = redis.connect(&f"127.0.0.1:{port}") else _ {
+        assert(false)
+        return
+    }
+    for command in ["hget", "lpop", "getdel", "mget", "hgetall"] {
+        let got = when command {
+            "hget" { text_or_error(c.hget("h", "f") else err { err }) }
+            "lpop" { text_or_error(c.lpop("l") else err { err }) }
+            "getdel" { text_or_error(c.getdel("k") else err { err }) }
+            "mget" {
+                let all = c.mget(&["k"]) else err { [err] }
+                text_or_error(all[0].copy())
+            }
+            _ {
+                let all = c.hgetall("h") else err { ["error": err] }
+                text_or_error(all.get("error").copy())
+            }
+        }
+        assert(got.contains("UTF-8"), f"{command}: {got}")
+    }
+}
+
+fn text_or_error(value: str?) -> str { return value else str("none") }
+
+fn let_answer(s: &mut net.TcpStream, buf: &mut [u8], pos: &mut usize) -> bool {
+    let args = read_mock_cmd(s, buf, pos) else { return false }
+    let bad: [u8] = [0xFFu8, 0xFEu8]
+    let name = arg_text(&args, 0)
+    let mut out: [u8] = []
+    if name == "MGET" { redis.push_str_bytes(&mut out, "*1\r\n") }
+    if name == "HGETALL" { redis.push_str_bytes(&mut out, "*2\r\n$1\r\na\r\n") }
+    out.extend(&bulk_bytes(&bad))
+    s.write_all(&out, 3000) else _ { return false }
+    return true
+}
+
+test "a connection inside a transaction or with a subscription doesn't go back to the pool" {
+    for changing in ["MULTI", "WATCH", "SELECT", "subscribe", "pipeline"] {
+        let port = answers([str("+OK\r\n"), str("+OK\r\n"), str("+OK\r\n")])
+        let pool = redis.Pool.new(redis.Config.new("127.0.0.1", port), 2, 2)
+        let mut c = pool.acquire() else _ {
+            assert(false)
+            return
+        }
+        when changing {
+            "subscribe" { c.subscribe(&["news"]) else _ { assert(false) } }
+            "pipeline" {
+                let mut p = redis.Pipeline.new()
+                p.cmd(&["multi"])
+                let _ = c.exec_pipeline(&p) else _ { [] }
+            }
+            _ { let _ = c.cmd(&[changing, "1"]) else _ { redis.Value.Null } }
+        }
+        pool.release(c)
+        assert(pool.idle_count() == 0, changing)
+        assert(pool.stats().active == 0)
+    }
+    // One that is finished with its transaction does.
+    let port = answers([str("+OK\r\n"), str("+OK\r\n"), str("*0\r\n")])
+    let pool = redis.Pool.new(redis.Config.new("127.0.0.1", port), 2, 2)
+    let mut c = pool.acquire() else _ {
+        assert(false)
+        return
+    }
+    let mut p = redis.Pipeline.new()
+    p.cmd(&["MULTI"])
+    p.cmd(&["SET", "a", "1"])
+    p.cmd(&["EXEC"])
+    let _ = c.exec_pipeline(&p) else _ { [] }
+    pool.release(c)
+    assert(pool.idle_count() == 1)
+}
+
+test "a connection that the server has ended isn't given to anybody" {
+    // The server ends each connection after one answer.
+    let port = answers([str("+PONG\r\n")])
+    let pool = redis.Pool.new(redis.Config.new("127.0.0.1", port), 2, 2)
+    for _ in 0..3 {
+        let mut c = pool.acquire() else err {
+            assert(false, err)
+            return
+        }
+        assert((c.ping() else err { err }) == "PONG")
+        pool.release(c)
+        sync.sleep_ms(100)
+    }
+    assert(pool.stats().total_created == 3, f"{pool.stats().total_created}")
+}
+
+test "a blocking pop waits as long as it was told, not only as long as the usual limit" {
+    let port = answers([str("|*2\r\n$1\r\nq\r\n$3\r\njob\r\n"), str("+PONG\r\n")])
+    let cfg = redis.Config.new("127.0.0.1", port).with_timeout(150)
+    let mut c = redis.Client.connect_config(&cfg) else _ {
+        assert(false)
+        return
+    }
+    let got = c.blpop(&["q"], 2) else err {
+        assert(false, err)
+        return
+    }
+    let item = got else {
+        assert(false, "nothing came")
+        return
+    }
+    assert(item.value == "job")
+    assert(c.timeout_ms == 150)
+    assert((c.ping() else err { err }) == "PONG")
+}
+
+test "a reply that claims to be huge or endless only gives an error" {
+    for bad in ["*9000000000000000\r\n", "%4000000000000000\r\n", "$9000000000000000\r\n"] {
+        let port = answers([bad.copy()])
+        let mut c = redis.connect(&f"127.0.0.1:{port}") else _ {
+            assert(false)
+            return
+        }
+        c.timeout_ms = 200
+        let _ = c.cmd(&["GET", "x"]) else _ { redis.Value.Null }
+        assert(c.is_closed(), bad)
+    }
+    let mut deep = str("")
+    for _ in 0..100000 { deep.push_str("*1\r\n") }
+    let port = answers([deep])
+    let mut c = redis.connect(&f"127.0.0.1:{port}") else _ {
+        assert(false)
+        return
+    }
+    let reply = c.cmd(&["GET", "x"]) else err {
+        assert(err.contains("levels"), err)
+        return
+    }
+    assert(false, f"{reply.is_null()}")
+}
+
+test "who waits for a place in the pool gets it as soon as it is free, and hears when the pool closes" {
+    let port = answers([str("+PONG\r\n"), str("+PONG\r\n")])
+    let pool = redis.Pool.new(redis.Config.new("127.0.0.1", port), 1, 1).with_acquire_timeout(3000)
+    let c = pool.acquire() else _ {
+        assert(false)
+        return
+    }
+    let other = pool.share()
+    let waits = sync.spawn(|| {
+        let mut conn = other.acquire() else err { return err }
+        let answer = conn.ping() else err { err }
+        other.release(conn)
+        return answer
+    })
+    sync.sleep_ms(50)
+    pool.release(c)
+    assert(waits.wait() == "PONG")
+    let taken = pool.acquire() else _ {
+        assert(false)
+        return
+    }
+    let third = pool.share()
+    let waits_too = sync.spawn(|| {
+        let conn = third.acquire() else err { return err }
+        third.release(conn)
+        return str("got one")
+    })
+    sync.sleep_ms(50)
+    pool.close_all()
+    let heard = waits_too.wait()
+    assert(heard.contains("closed"), heard)
+    pool.release(taken)
+    assert(pool.idle_count() == 0)
+}
+
+test "addresses: an @ in the password, IPv6, and no password in an error" {
+    let a = redis.Config.parse_url("redis://me:p@ss@db.local:7000/2") else err {
+        assert(false, err)
+        return
+    }
+    assert(a.host == "db.local")
+    assert((a.password else "") == "p@ss")
+    let b = redis.Config.parse_url("redis://[::1]:7001") else err {
+        assert(false, err)
+        return
+    }
+    assert(b.host == "::1")
+    assert(b.port == 7001)
+    let c = redis.Config.parse_url("redis://[::1]") else err {
+        assert(false, err)
+        return
+    }
+    assert(c.port == 6379)
+    for bad in [
+        "http://me:secret@db",
+        "redis://me:secret@",
+        "redis://me:secret@[::1",
+        "redis://me:secret@[::1]7",
+    ] {
+        let cfg = redis.Config.parse_url(bad) else err {
+            assert(!err.contains("secret"), err)
+            continue
+        }
+        assert(false, cfg.host.copy())
+    }
+}
