@@ -1,0 +1,309 @@
+// Against a real server, for example `KRAKEN_REDIS_TEST_URL=redis://127.0.0.1:6379/9 kraken test tests`. The database in
+// the address is emptied. Without the variable, nothing happens here.
+import "redis"
+import { Client, Config, FieldValue, Pipeline, Value, ZMember } from "redis"
+import "std/os"
+import "std/collections"
+import "std/sync"
+
+struct User { id: int, name: str }
+
+fn live(resp3: bool) -> Client? fails str {
+    let url = os.env("KRAKEN_REDIS_TEST_URL") else { return none }
+    let mut r = try redis.connect(&url)
+    if resp3 { let _ = try r.hello(3) }
+    let _ = try r.cmd(&["FLUSHDB"])
+    return r
+}
+
+fn sorted(items: [str]) -> str {
+    let mut items = items
+    collections.sort(&mut items)
+    return items.join(",")
+}
+
+fn text(value: str?) -> str { return value else str("none") }
+
+fn number(value: int?) -> int { return value else -999 }
+
+fn score(value: float?) -> float { return value else -999.0 }
+
+fn check_texts_numbers_bytes_and_keys() fails str {
+    for resp3 in [false, true] {
+        let mut r = try live(resp3) else { return }
+        assert(try r.ping() == "PONG")
+        assert((try r.get("nothing")).is_none())
+        try r.set("a", "é\r\n$5\r\n")
+        assert(text(try r.get("a")) == "é\r\n$5\r\n")
+        try r.set_bytes("raw", &[0u8, 255u8, 13u8, 10u8])
+        assert(((try r.get_bytes("raw")) else []) == [0u8, 255u8, 13u8, 10u8])
+        let mut is_refused = false
+        let _ = r.get("raw") else _ {
+            is_refused = true
+            none
+        }
+        assert(is_refused)
+        try r.set_int("n", 41)
+        assert(try r.incr("n") == 42 && try r.incr_by("n", -2) == 40 && try r.decr("n") == 39)
+        assert(number(try r.get_int("n")) == 39)
+        assert(try r.incr_by_float("f", 1.5) == 1.5)
+        assert(
+            try r.set_nx("once", "1") &&
+                !(try r.set_nx("once", "2")) &&
+                !(try r.set_nx_ex("once", "2", 9)),
+        )
+        try r.set_ex("soon", "x", 100)
+        assert((try r.ttl("soon")) > 90 && (try r.pttl("soon")) > 90000)
+        assert(try r.persist("soon") && try r.ttl("soon") == -1 && try r.ttl("gone") == -2)
+        assert(try r.expire("soon", 50) && try r.pexpire("soon", 50000))
+        try r.set_json("user", &User(id: 7, name: str("Ada")))
+        let user: User = (try r.get_json[User]("user")) else {
+            assert(false, "no user")
+            return
+        }
+        assert(user.id == 7 && user.name == "Ada")
+        try r.mset_map(&["x": "1", "y": "2"])
+        let found = try r.mget(&["x", "none", "y"])
+        assert(
+            found.len() == 3 &&
+                text(found[0].copy()) == "1" &&
+                found[1].is_none() &&
+                text(found[2].copy()) == "2",
+        )
+        try r.rename("x", "z")
+        assert(!(try r.exists("x")) && try r.exists("z") && try r.key_type("z") == "string")
+        assert(
+            text(try r.getdel("z")) == "1" &&
+                try r.del("z") == 0 &&
+                try r.del_many(&["y", "n"]) == 2,
+        )
+        let _ = r.incr("user") else err {
+            assert(err.contains("integer"), err)
+            0
+        }
+        assert(try r.ping() == "PONG")
+    }
+}
+
+fn check_hashes_lists_sets_and_sorted_sets() fails str {
+    for resp3 in [false, true] {
+        let mut r = try live(resp3) else { return }
+        assert(
+            try r.hset("h", "a", "1") == 1 &&
+                try r.hset("h", "b", "") == 1 &&
+                try r.hset("h", "a", "2") == 0,
+        )
+        assert(
+            text(try r.hget("h", "a")) == "2" &&
+                text(try r.hget("h", "b")) == "" &&
+                (try r.hget("h", "c")).is_none(),
+        )
+        let all = try r.hgetall("h")
+        assert(all.len() == 2 && all["a"] == "2" && try r.hlen("h") == 2 && try r.hexists("h", "a"))
+        assert(
+            sorted(try r.hkeys("h")) == "a,b" &&
+                sorted(try r.hvals("h")) == ",2" &&
+                try r.hdel("h", "b") == 1,
+        )
+        assert((try r.hmget("h", &["a", "b"]))[1].is_none())
+        assert(
+            try r.rpush("l", "2") == 1 && try r.lpush("l", "1") == 2 && try r.rpush("l", "3") == 3,
+        )
+        assert((try r.lrange("l", 0, -1)).join(",") == "1,2,3" && try r.llen("l") == 3)
+        assert(text(try r.lpop("l")) == "1" && text(try r.rpop("l")) == "3")
+        let item = (try r.blpop(&["no", "l"], 1)) else {
+            assert(false, "no item")
+            return
+        }
+        assert(item.key == "l" && item.value == "2")
+        assert((try r.brpop(&["l"], 1)).is_none() && try r.ping() == "PONG")
+        for name in ["a", "b", "c"] { let _ = try r.sadd("s", name) }
+        for name in ["b", "c", "d"] { let _ = try r.sadd("t", name) }
+        assert(
+            sorted(try r.sunion(&["s", "t"])) == "a,b,c,d" &&
+                sorted(try r.sinter(&["s", "t"])) == "b,c",
+        )
+        assert(
+            sorted(try r.sdiff(&["s", "t"])) == "a" &&
+                try r.scard("s") == 3 &&
+                try r.sismember("s", "a"),
+        )
+        assert(try r.srem("s", "a") == 1 && sorted(try r.smembers("s")) == "b,c")
+        let scores = [
+            ZMember(member: str("one"), score: 1.0),
+            ZMember(member: str("half"), score: 0.5),
+        ]
+        assert(try r.zadd_many("z", &scores) == 2 && try r.zadd("z", float.inf, "most") == 1)
+        assert((try r.zrange("z", 0, -1)).join(",") == "half,one,most" && try r.zcard("z") == 3)
+        assert(
+            (try r.zrevrange("z", 0, 0)).join(",") == "most" &&
+                score(try r.zscore("z", "most")) == float.inf,
+        )
+        assert(
+            (try r.zrange_with_scores("z", 0, 0))[0].score == 0.5 &&
+                (try r.zscore("z", "no")).is_none(),
+        )
+        assert((try r.zrevrange_with_scores("z", 1, 1))[0].member == "one")
+        assert(
+            number(try r.zrank("z", "one")) == 1 &&
+                number(try r.zrevrank("z", "one")) == 1 &&
+                try r.zincrby("z", 2.5, "half") == 3.0,
+        )
+        assert(
+            try r.zcount("z", "1", "(3") == 1 &&
+                (try r.zrangebyscore("z", "-inf", "3")).join(",") == "one,half",
+        )
+        assert(try r.zrem("z", "most") == 1)
+    }
+}
+
+fn check_transactions_scripts_and_pipelines() fails str {
+    for resp3 in [false, true] {
+        let mut r = try live(resp3) else { return }
+        try r.multi()
+        let _ = try r.cmd(&["SET", "a", "1"])
+        let _ = try r.cmd(&["INCR", "a"])
+        let done = (try r.exec()) else {
+            assert(false, "no answers")
+            return
+        }
+        assert(done.len() == 2 && number(done[1].as_int()) == 2)
+        // Somebody else changes a watched key, so nothing happens.
+        let mut other = try live(false) else { return }
+        try r.set("w", "1")
+        try r.watch(&["w"])
+        try other.set("w", "2")
+        try r.multi()
+        let _ = try r.cmd(&["SET", "w", "3"])
+        assert((try r.exec()).is_none() && text(try r.get("w")) == "2")
+        try r.multi()
+        try r.discard()
+        try r.watch(&["w"])
+        try r.unwatch()
+        let answer = try r.eval("return {KEYS[1], ARGV[1]}", &["k"], &["v"])
+        let parts = answer.as_array() else { fail str("no list") }
+        assert(parts.len() == 2)
+        let sha = try r.script_load("return tonumber(ARGV[1]) + 1")
+        assert(number((try r.evalsha(&sha, &[], &["4"])).as_int()) == 5)
+        let mut pipe = Pipeline.new()
+        for i in 0..500 { pipe.cmd(&["SET", &f"p:{i}", &f"{i}"]) }
+        pipe.cmd(&["INCR", "w"])
+        pipe.cmd(&["LPUSH", "w", "x"])
+        pipe.cmd(&["GET", "p:499"])
+        let answers = try r.exec_pipeline(&pipe)
+        assert(
+            answers.len() == 503 && number(answers[500].as_int()) == 3 && answers[501].is_error(),
+        )
+        assert((answers[502].as_str() else str("")) == "499")
+        let mut cursor = str("0")
+        let mut seen: [str: bool] = [:]
+        while true {
+            let page = try r.scan(&cursor, str("p:*"), 50)
+            for key in &page.items { seen[key.copy()] = true }
+            cursor = page.cursor
+            if cursor == "0" { break }
+        }
+        assert(seen.len() == 500)
+    }
+}
+
+fn check_scans_streams_and_blocking_reads() fails str {
+    for resp3 in [false, true] {
+        let mut r = try live(resp3) else { return }
+        let _ = try r.hset("h", "a", "1")
+        let _ = try r.sadd("s", "m")
+        let _ = try r.zadd("z", 1.5, "m")
+        assert((try r.hscan("h", "0", none, none)).fields["a"] == "1")
+        assert((try r.sscan("s", "0", none, none)).items.join(",") == "m")
+        assert((try r.zscan("z", "0", none, none)).members[0].score == 1.5)
+        let first = try r.xadd("x", "*", &[FieldValue(field: str("k"), value: str("v"))])
+        let _ = try r.xadd_map("x", "*", &["k": "w"])
+        assert(try r.xlen("x") == 2)
+        let entries = try r.xrange("x", "-", "+", none)
+        assert(entries.len() == 2 && entries[0].id == first && entries[1].fields["k"] == "w")
+        assert((try r.xread("x", &first, none, none)).len() == 1)
+        assert((try r.xread("x", "$", none, 50)).is_empty() && try r.ping() == "PONG")
+    }
+}
+
+fn check_channels_and_patterns() fails str {
+    for resp3 in [false, true] {
+        let mut r = try live(resp3) else { return }
+        let mut other = try live(false) else { return }
+        try r.subscribe(&["news", "more"])
+        try r.psubscribe(&["n*"])
+        assert(try other.publish("news", "hello") == 2)
+        let mut kinds: [str] = []
+        for _ in 0..2 {
+            let message = try r.next_message()
+            assert(message.channel == "news" && message.payload == "hello")
+            kinds.push((message.pattern.copy()) else str("-"))
+        }
+        assert(sorted(kinds) == "-,n*")
+        try r.unsubscribe(&[])
+        try r.punsubscribe(&[])
+        assert(try other.publish("news", "nobody") == 0)
+        assert(try r.ping() == "PONG")
+    }
+}
+
+fn check_a_pool_and_a_command_that_takes_too_long() fails str {
+    let url = os.env("KRAKEN_REDIS_TEST_URL") else { return }
+    let mut r = try live(false) else { return }
+    try r.set_int("n", 0)
+    let pool = try redis.pool_with(&url, 4)
+    let mut tasks: [sync.Task[int]] = []
+    for _ in 0..40 {
+        let pool = pool.share()
+        tasks.push(sync.spawn(|| {
+            let mut failed = 0
+            for _ in 0..25 {
+                let _ = pool.with_conn(|c| try c.incr("n")) else _ {
+                    failed += 1
+                    0
+                }
+            }
+            return failed
+        }))
+    }
+    for failed in &sync.wait_each(tasks) { assert(failed == 0) }
+    assert(number(try r.get_int("n")) == 1000)
+    assert(pool.stats().active == 0 && pool.stats().total_created <= 4)
+    r.timeout_ms = 200
+    let mut is_late = false
+    let _ = r.cmd(
+        &[
+            "EVAL",
+            "local t = redis.call('TIME')[1] while redis.call('TIME')[1] - t < 2 do end return 1",
+            "0",
+        ],
+    ) else _ {
+        is_late = true
+        Value.Null
+    }
+    assert(is_late && r.is_closed())
+}
+
+test "live: texts, numbers, bytes and keys" {
+    check_texts_numbers_bytes_and_keys() else err { assert(false, err) }
+}
+
+test "live: hashes, lists, sets and sorted sets" {
+    check_hashes_lists_sets_and_sorted_sets() else err { assert(false, err) }
+}
+
+test "live: transactions, scripts and pipelines" {
+    check_transactions_scripts_and_pipelines() else err { assert(false, err) }
+}
+
+test "live: scans, streams, and blocking reads" {
+    check_scans_streams_and_blocking_reads() else err { assert(false, err) }
+}
+
+test "live: channels and patterns" {
+    check_channels_and_patterns() else err { assert(false, err) }
+}
+
+test "live: a pool, and a command that takes too long" {
+    check_a_pool_and_a_command_that_takes_too_long() else err { assert(false, err) }
+}
