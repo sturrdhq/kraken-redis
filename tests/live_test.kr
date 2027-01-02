@@ -1,7 +1,7 @@
 // Against a real server, for example `KRAKEN_REDIS_TEST_URL=redis://127.0.0.1:6379/9 kraken test tests`. The database in
 // the address is emptied. Without the variable, nothing happens here.
 import "redis"
-import { Client, Config, FieldValue, Pipeline, Value, ZMember } from "redis"
+import { Client, FieldValue, Pipeline, Value, ZMember } from "redis"
 import "std/os"
 import "std/collections"
 import "std/sync"
