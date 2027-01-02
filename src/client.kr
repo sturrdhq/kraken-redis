@@ -1,3 +1,4 @@
+import { Deque } from "std/collections"
 import "std/json"
 import "std/net"
 import "std/sync"
@@ -42,25 +43,19 @@ enum Transport {
 pub struct Pipeline {
     wire: [u8]
     count: usize
-    /// What its commands do to the connection, see `Client.is_changed` and `Client.in_transaction`.
-    is_changed: bool
-    in_transaction: bool?
+    /// The commands that change something at the connection.
+    marks: [Mark]
 
     /// Creates an empty command pipeline.
     pub fn new() -> Pipeline {
-        return Pipeline(wire: [], count: 0, is_changed: false, in_transaction: none)
+        return Pipeline(wire: [], count: 0, marks: [])
     }
 
     /// Appends a command to the pipeline batch.
     pub fn cmd(&mut self, args: &[&str]) {
         // Without a name there would be no answer, and the pipeline would wait for one.
         if args.is_empty() { return }
-        when effect_of(args[0]) {
-            Begins { self.in_transaction = true }
-            Ends { self.in_transaction = false }
-            Changes { self.is_changed = true }
-            Nothing {}
-        }
+        self.mark(args[0], args.len())
         push_command(&mut self.wire, args)
         self.count += 1
     }
@@ -69,12 +64,7 @@ pub struct Pipeline {
     pub fn cmd_owned(&mut self, args: &[str]) {
         // Without a name there would be no answer, and the pipeline would wait for one.
         if args.is_empty() { return }
-        when effect_of(&args[0]) {
-            Begins { self.in_transaction = true }
-            Ends { self.in_transaction = false }
-            Changes { self.is_changed = true }
-            Nothing {}
-        }
+        self.mark(&args[0], args.len())
         push_command_owned(&mut self.wire, args)
         self.count += 1
     }
@@ -83,12 +73,7 @@ pub struct Pipeline {
     pub fn cmd_bytes(&mut self, args: &[[u8]]) {
         // Without a name there would be no answer, and the pipeline would wait for one.
         if args.is_empty() { return }
-        when effect_of(args[0].text() else "") {
-            Begins { self.in_transaction = true }
-            Ends { self.in_transaction = false }
-            Changes { self.is_changed = true }
-            Nothing {}
-        }
+        self.mark(args[0].text() else "", args.len())
         push_command_bytes(&mut self.wire, args)
         self.count += 1
     }
@@ -107,9 +92,20 @@ pub struct Pipeline {
     pub fn clear(&mut self) {
         self.wire.clear()
         self.count = 0
-        self.is_changed = false
-        self.in_transaction = none
+        self.marks.clear()
     }
+
+    fn mark(&mut self, name: &str, words: usize) {
+        let effect = effect_of(name)
+        if effect == Effect.Nothing { return }
+        self.marks.push(Mark(at: self.count, effect: effect, words: words))
+    }
+}
+
+struct Mark {
+    at: usize
+    effect: Effect
+    words: usize
 }
 
 /// A connected Redis or Valkey client supporting RESP2 and RESP3 commands,
@@ -135,10 +131,20 @@ pub struct Client {
     pos: usize
     pub timeout_ms: int
     is_broken: bool
-    /// Between `MULTI` or `WATCH` and their end.
-    in_transaction: bool
+    /// Between `MULTI` and its end.
+    in_multi: bool
+    /// Between `WATCH` and its end.
+    is_watching: bool
     /// It isn't as the pool made it: it has subscribed to something, or has another database or user.
     is_changed: bool
+    /// Its channels with `c:` in front, and its patterns with `p:`.
+    subscriptions: [str: bool]
+    /// With RESP2, a message of a channel looks like any other list. So it only counts as one when this is true.
+    has_plain_messages: bool
+    /// Messages that came while it waited for something else. `next_message` gives them.
+    news: Deque[Value]
+    /// Its place in the pool that it comes from. That gets it back when this connection goes away, however that happens.
+    place: Place?
 
     /// Connects to a plain TCP Redis server at `host:port`.
     pub fn connect(host: &str, port: u16) -> Client fails str {
@@ -172,8 +178,13 @@ pub struct Client {
             pos: 0,
             timeout_ms: cfg.timeout_ms,
             is_broken: false,
-            in_transaction: false,
+            in_multi: false,
+            is_watching: false,
             is_changed: false,
+            subscriptions: [:],
+            has_plain_messages: false,
+            news: Deque.new(),
+            place: none,
         )
 
         if cfg.resp3 {
@@ -222,28 +233,31 @@ pub struct Client {
     /// Fails if Redis returns an error or RESP3 blob error reply.
     pub fn cmd(&mut self, args: &[&str]) -> Value fails str {
         if args.is_empty() { fail str("a command needs a name") }
-        self.note_state(args[0])
+        let effect = effect_of(args[0])
+        try refuse_many_answers(&effect, args.len())
         let wire = encode_command(args)
         try self.send_raw(&wire)
-        return try check_error(try self.read_reply())
+        return try check_error(try self.read_answer(&effect))
     }
 
     /// Sends a raw Redis command from owned strings and returns the decoded RESP `Value`.
     pub fn cmd_owned(&mut self, args: &[str]) -> Value fails str {
         if args.is_empty() { fail str("a command needs a name") }
-        self.note_state(&args[0])
+        let effect = effect_of(&args[0])
+        try refuse_many_answers(&effect, args.len())
         let wire = encode_command_owned(args)
         try self.send_raw(&wire)
-        return try check_error(try self.read_reply())
+        return try check_error(try self.read_answer(&effect))
     }
 
     /// Sends a raw binary-safe Redis command and returns the decoded RESP `Value`.
     pub fn cmd_bytes(&mut self, args: &[[u8]]) -> Value fails str {
         if args.is_empty() { fail str("a command needs a name") }
-        self.note_state(args[0].text() else "")
+        let effect = effect_of(args[0].text() else "")
+        try refuse_many_answers(&effect, args.len())
         let wire = encode_command_bytes(args)
         try self.send_raw(&wire)
-        return try check_error(try self.read_reply())
+        return try check_error(try self.read_answer(&effect))
     }
 
     /// Sends all queued commands in `pipe` in one write and reads every reply in order.
@@ -252,15 +266,18 @@ pub struct Client {
         if pipe.is_empty() {
             return []
         }
-        if pipe.is_changed { self.is_changed = true }
-        if let open = pipe.in_transaction { self.in_transaction = open }
+        for mark in &pipe.marks { try refuse_many_answers(&mark.effect, mark.words) }
         try self.send_raw(&pipe.wire)
         let mut replies: [Value] = []
         replies.reserve(pipe.count)
-        let mut i = 0usize
-        while i < pipe.count {
-            replies.push(try self.read_reply())
-            i += 1
+        let mut next_mark = 0usize
+        for i in 0..pipe.count {
+            let mut effect = Effect.Nothing
+            if next_mark < pipe.marks.len() && pipe.marks[next_mark].at == i {
+                effect = pipe.marks[next_mark].effect.copy()
+                next_mark += 1
+            }
+            replies.push(try self.read_answer(&effect))
         }
         return replies
     }
@@ -804,7 +821,8 @@ pub struct Client {
     pub fn zscore(&mut self, key: &str, member: &str) -> float? fails str {
         let v = try self.cmd(&["ZSCORE", key, member])
         if v.is_null() { return none }
-        return v.as_float()
+        let score = v.as_float() else { fail str("the reply to ZSCORE isn't a number") }
+        return score
     }
 
     /// Returns the zero-based ascending rank of `member` in the sorted set at `key` (`ZRANK`), or `none` if absent.
@@ -1102,7 +1120,7 @@ pub struct Client {
         let v = try self.cmd_owned(&args)
         let pair = v.as_array() else { fail str("expected 2-element array from SCAN") }
         if pair.len() < 2 { fail str("truncated SCAN reply") }
-        let next_cur = pair[0].as_str() else str("0")
+        let next_cur = pair[0].as_str() else { fail str("no cursor in the reply to SCAN") }
         let items = try value_to_str_list(&pair[1], "SCAN")
         return ScanPage(cursor: next_cur, items: items)
     }
@@ -1121,7 +1139,7 @@ pub struct Client {
         let v = try self.cmd_owned(&args)
         let pair = v.as_array() else { fail str("expected 2-element array from SSCAN") }
         if pair.len() < 2 { fail str("truncated SSCAN reply") }
-        let next_cur = pair[0].as_str() else str("0")
+        let next_cur = pair[0].as_str() else { fail str("no cursor in the reply to SSCAN") }
         let items = try value_to_str_list(&pair[1], "SSCAN")
         return ScanPage(cursor: next_cur, items: items)
     }
@@ -1140,7 +1158,7 @@ pub struct Client {
         let v = try self.cmd_owned(&args)
         let pair = v.as_array() else { fail str("expected 2-element array from HSCAN") }
         if pair.len() < 2 { fail str("truncated HSCAN reply") }
-        let next_cur = pair[0].as_str() else str("0")
+        let next_cur = pair[0].as_str() else { fail str("no cursor in the reply to HSCAN") }
         let fields = try value_to_str_map(&pair[1], "HSCAN")
         return HashScanPage(cursor: next_cur, fields: fields)
     }
@@ -1159,7 +1177,7 @@ pub struct Client {
         let v = try self.cmd_owned(&args)
         let pair = v.as_array() else { fail str("expected 2-element array from ZSCAN") }
         if pair.len() < 2 { fail str("truncated ZSCAN reply") }
-        let next_cur = pair[0].as_str() else str("0")
+        let next_cur = pair[0].as_str() else { fail str("no cursor in the reply to ZSCAN") }
         let members = try value_to_zmembers(&pair[1], "ZSCAN")
         return ZScanPage(cursor: next_cur, members: members)
     }
@@ -1187,67 +1205,50 @@ pub struct Client {
     /// ```
     pub fn subscribe(&mut self, channels: &[&str]) fails str {
         if channels.is_empty() { return }
-        self.is_changed = true
-        let mut args: [&str] = ["SUBSCRIBE"]
-        for ch in channels { args.push(ch) }
-        let wire = encode_command(&args)
-        try self.send_raw(&wire)
-        let mut i = 0usize
-        while i < channels.len() {
-            let _ = try check_error(try self.read_reply())
-            i += 1
-        }
+        try self.change_subscriptions("SUBSCRIBE", channels, channels.len())
     }
 
-    /// Unsubscribes from channels on a Pub/Sub connection.
+    /// Unsubscribes from `channels`, or from all channels if the list is empty.
     pub fn unsubscribe(&mut self, channels: &[&str]) fails str {
-        let mut args: [&str] = ["UNSUBSCRIBE"]
-        for ch in channels { args.push(ch) }
-        let wire = encode_command(&args)
-        try self.send_raw(&wire)
-        let count = channels.is_empty() ? 1usize : channels.len()
-        let mut i = 0usize
-        while i < count {
-            let _ = try check_error(try self.read_reply())
-            i += 1
+        // Without names, the server ends all of them, and answers once for each.
+        let mut answers = channels.len()
+        if channels.is_empty() {
+            for key, _ in &self.subscriptions {
+                if key.starts_with("c:") { answers += 1 }
+            }
         }
+        try self.change_subscriptions("UNSUBSCRIBE", channels, answers.max(1))
     }
 
     /// Subscribes to glob channel patterns (`PSUBSCRIBE`) and reads confirmations.
     pub fn psubscribe(&mut self, patterns: &[&str]) fails str {
         if patterns.is_empty() { return }
-        self.is_changed = true
-        let mut args: [&str] = ["PSUBSCRIBE"]
-        for pat in patterns { args.push(pat) }
-        let wire = encode_command(&args)
-        try self.send_raw(&wire)
-        let mut i = 0usize
-        while i < patterns.len() {
-            let _ = try check_error(try self.read_reply())
-            i += 1
-        }
+        try self.change_subscriptions("PSUBSCRIBE", patterns, patterns.len())
     }
 
-    /// Unsubscribes from glob channel patterns (`PUNSUBSCRIBE`).
+    /// Unsubscribes from glob channel patterns (`PUNSUBSCRIBE`), or from all of them if the list is empty.
     pub fn punsubscribe(&mut self, patterns: &[&str]) fails str {
-        let mut args: [&str] = ["PUNSUBSCRIBE"]
-        for pat in patterns { args.push(pat) }
-        let wire = encode_command(&args)
-        try self.send_raw(&wire)
-        let count = patterns.is_empty() ? 1usize : patterns.len()
-        let mut i = 0usize
-        while i < count {
-            let _ = try check_error(try self.read_reply())
-            i += 1
+        // Without names, the server ends all of them, and answers once for each.
+        let mut answers = patterns.len()
+        if patterns.is_empty() {
+            for key, _ in &self.subscriptions {
+                if key.starts_with("p:") { answers += 1 }
+            }
         }
+        try self.change_subscriptions("PUNSUBSCRIBE", patterns, answers.max(1))
     }
 
     /// Blocks until the next published message arrives on a subscribed (`SUBSCRIBE` or `PSUBSCRIBE`) connection.
     pub fn next_message(&mut self) -> PubSubMessage fails str {
         while true {
-            // No message in time is no failure: nothing of one has been read yet, so the next call can go on waiting.
-            if self.buf.len() == self.pos { try self.wait_for_data() }
-            let val = try check_error(try self.read_reply())
+            let mut val = Value.Null
+            if let kept = self.news.pop_front() {
+                val = kept
+            } else {
+                // No message in time is no failure: nothing of one has been read yet, so the next call can go on waiting.
+                if self.buf.len() == self.pos { try self.wait_for_data() }
+                val = try check_error(try self.read_any())
+            }
             if let items = val.as_array() {
                 if items.len() >= 3 {
                     let kind = items[0].as_str() else ""
@@ -1269,19 +1270,47 @@ pub struct Client {
 
     // --- Streaming RESP2 / RESP3 Reader ---
 
-    /// Remembers what a command changes at the connection, so that the pool knows if it can use it again.
-    fn note_state(&mut self, name: &str) {
-        when effect_of(name) {
-            Begins { self.in_transaction = true }
-            Ends { self.in_transaction = false }
-            Changes { self.is_changed = true }
-            Nothing {}
+    /// Sends the command and waits until the server has confirmed it `answers` times.
+    fn change_subscriptions(&mut self, command: &str, names: &[&str], answers: usize) fails str {
+        let mut args: [&str] = [command]
+        for name in names { args.push(name) }
+        let wire = encode_command(&args)
+        try self.send_raw(&wire)
+        for _ in 0..answers { let _ = try check_error(try self.read_confirmation()) }
+    }
+
+    /// Reads the answer to a command, and remembers what it changed at the connection, so that the pool knows if it can use
+    /// it again. A command that was refused has changed nothing.
+    fn read_answer(&mut self, effect: &Effect) -> Value fails str {
+        let answer = if *effect == Effect.Subscribes {
+            try self.read_confirmation()
+        } else {
+            try self.read_reply()
         }
+        let is_done = !answer.is_error()
+        when effect {
+            Multi { if is_done { self.in_multi = true } }
+            Watch { if is_done { self.is_watching = true } }
+            Finish {
+                // EXECABORT is an error too, but the transaction is over.
+                if is_done || (answer.error_text() else "").starts_with("EXECABORT") {
+                    self.in_multi = false
+                    self.is_watching = false
+                }
+            }
+            Unwatch {
+                // Inside of a transaction, this only waits for its end.
+                if is_done && !self.in_multi { self.is_watching = false }
+            }
+            Changes { self.is_changed = true }
+            Subscribes | Nothing {}
+        }
+        return answer
     }
 
     /// Whether the pool can give this connection to somebody else.
     fn is_clean(&self) -> bool {
-        return !self.is_broken && !self.in_transaction && !self.is_changed
+        return !self.is_broken && !self.in_multi && !self.is_watching && !self.is_changed
     }
 
     /// Whether the server has ended this connection while nobody used it. An idle one has nothing to read, so anything
@@ -1296,17 +1325,66 @@ pub struct Client {
         return is_ready
     }
 
-    /// Reads the answer to a command. If that fails halfway, for example after a timeout, the rest can still come later. The
-    /// next command would take it for its own answer, so the connection can't be used any more.
+    /// Reads whatever comes next. If that fails halfway, for example after a timeout, the rest can still come later. The next
+    /// command would take it for its own answer, so the connection can't be used any more.
+    fn read_any(&mut self) -> Value fails str {
+        let value = self.read_value(0) else err {
+            self.is_broken = true
+            fail err
+        }
+        return value
+    }
+
+    /// Reads the answer to a command. Messages of channels can come before it, and are kept for `next_message`.
     fn read_reply(&mut self) -> Value fails str {
         while true {
-            let value = self.read_value(0) else err {
-                self.is_broken = true
-                fail err
+            let value = try self.read_any()
+            let is_message = is_channel_message(&value)
+            // With RESP3, the server marks everything that it sends by itself.
+            if value.is_push() {
+                if is_message { self.news.push_back(value) }
+                continue
             }
-            // With RESP3, the server can send news between two answers.
-            if value.is_push() && !self.is_changed { continue }
+            if is_message && self.has_plain_messages {
+                self.news.push_back(value)
+                continue
+            }
             return value
+        }
+    }
+
+    /// Reads the answer to a command that begins or ends a subscription.
+    fn read_confirmation(&mut self) -> Value fails str {
+        self.is_changed = true
+        while true {
+            let value = try self.read_any()
+            if value.is_error() { return value }
+            if is_channel_message(&value) {
+                self.news.push_back(value)
+                continue
+            }
+            let kind = value.kind() else ""
+            let group = when kind {
+                "subscribe" | "unsubscribe" { "c:" }
+                "psubscribe" | "punsubscribe" { "p:" }
+                "ssubscribe" | "sunsubscribe" { "s:" }
+                _ { "" }
+            }
+            if !group.is_empty() {
+                if let name = value.second_text() {
+                    let key = f"{group}{name}"
+                    if kind == "subscribe" || kind == "psubscribe" || kind == "ssubscribe" {
+                        self.subscriptions[key] = true
+                    } else {
+                        let _ = self.subscriptions.remove(&key)
+                    }
+                }
+                self.has_plain_messages = !value.is_push() && !self.subscriptions.is_empty()
+                return value
+            }
+            if value.is_push() { continue }
+            self.is_broken = true
+            fail str("the server didn't confirm a change of the subscriptions")
         }
     }
 
@@ -1346,7 +1424,7 @@ pub struct Client {
             return Value.Bool(rest_str == "t")
         }
         if prefix == ',' {
-            let f = rest_str.parse_float() else { fail f"invalid RESP double '{rest_str}'" }
+            let f = parse_double(&rest_str) else { fail f"invalid RESP double '{rest_str}'" }
             return Value.Double(f)
         }
         if prefix == '(' {
@@ -1514,9 +1592,13 @@ const MOST_LINE: usize = 1048576
 
 /// What a command leaves behind at its connection.
 enum Effect {
-    /// A transaction begins, or keys are watched for one.
-    Begins
-    Ends
+    Multi
+    Watch
+    /// The end of a transaction.
+    Finish
+    Unwatch
+    /// Begins or ends a subscription. The server answers once for each channel.
+    Subscribes
     /// The connection isn't the same for the next user.
     Changes
     Nothing
@@ -1541,13 +1623,34 @@ fn effect_of(name: &str) -> Effect {
         return Effect.Nothing
     }
     return when name.to_upper() {
-        "MULTI" | "WATCH" { Effect.Begins }
-        "EXEC" | "DISCARD" | "UNWATCH" { Effect.Ends }
-        "SELECT" | "AUTH" | "HELLO" | "CLIENT" | "MONITOR" | "SUBSCRIBE" | "PSUBSCRIBE" |
-            "SSUBSCRIBE" | "READONLY" | "RESET" {
+        "MULTI" { Effect.Multi }
+        "WATCH" { Effect.Watch }
+        "EXEC" | "DISCARD" { Effect.Finish }
+        "UNWATCH" { Effect.Unwatch }
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" |
+            "SUNSUBSCRIBE" {
+            Effect.Subscribes
+        }
+        "SELECT" | "AUTH" | "HELLO" | "CLIENT" | "MONITOR" | "READONLY" | "READWRITE" | "RESET" {
             Effect.Changes
         }
         _ { Effect.Nothing }
+    }
+}
+
+/// `words` are the name of the command and everything after it.
+fn refuse_many_answers(effect: &Effect, words: usize) fails str {
+    if *effect == Effect.Subscribes && words != 2 {
+        fail str(
+            "the server answers once for each channel, so give one channel here, or use `subscribe`, `psubscribe` or `unsubscribe`",
+        )
+    }
+}
+
+fn is_channel_message(value: &Value) -> bool {
+    return when value.kind() else "" {
+        "message" | "pmessage" | "smessage" { true }
+        _ { false }
     }
 }
 
@@ -1613,24 +1716,28 @@ fn value_to_zmembers(v: &Value, op: &str) -> [ZMember] fails str {
     if !items.is_empty() && items[0].as_array().is_some() {
         out.reserve(items.len())
         for pair_val in items {
-            if let pair = pair_val.as_array() {
-                if pair.len() >= 2 {
-                    let member = try text_of(&pair[0], op)
-                    let score = pair[1].as_float() else 0.0
-                    out.push(ZMember(member: member, score: score))
-                }
+            let pair = pair_val.as_array() else {
+                fail f"expected lists of two in the reply to {op}"
             }
+            if pair.len() < 2 { fail f"expected a member and its score in the reply to {op}" }
+            out.push(try member_of(&pair[0], &pair[1], op))
         }
         return out
     }
     let mut i = 0usize
     while i + 1 < items.len() {
-        let member = try text_of(&items[i], op)
-        let score = items[i + 1].as_float() else 0.0
-        out.push(ZMember(member: member, score: score))
+        out.push(try member_of(&items[i], &items[i + 1], op))
         i += 2
     }
     return out
+}
+
+fn member_of(name: &Value, score: &Value, op: &str) -> ZMember fails str {
+    let member = try text_of(name, op)
+    let number = score.as_float() else {
+        fail f"the score of '{member}' in the reply to {op} isn't a number"
+    }
+    return ZMember(member: member, score: number)
 }
 
 fn parse_stream_entries(v: &Value) -> [StreamEntry] fails str {
@@ -1680,6 +1787,14 @@ struct PoolInner {
         self.active = self.active.saturating_sub(1)
         if let places = &self.places { places.try_send(true) else _ {} }
     }
+}
+
+/// One of the connections that a pool can have open at the same time. It goes back by itself, also when a task ends with a
+/// panic, or when somebody forgets `release`.
+struct Place {
+    inner: Mutex[PoolInner]
+
+    auto fn close(self) { self.inner.update(|p| { p.give_back() }) }
 }
 
 enum AcquireStep {
@@ -1767,30 +1882,29 @@ pub struct Pool {
                 }
             }
         }
+        self.inner.update(|p| { p.active += 1 })
+        let place = Place(inner: self.inner.share())
         while true {
             let step = self.inner.with_lock(|p| {
                 if p.closed { return AcquireStep.Closed }
-                if let conn = p.idle.pop() {
-                    p.active += 1
-                    return AcquireStep.Reuse(conn)
-                }
-                p.active += 1
+                if let conn = p.idle.pop() { return AcquireStep.Reuse(conn) }
                 return AcquireStep.Create
             })
 
             when step {
                 Closed { fail str("Redis connection pool is closed") }
                 Reuse(conn) {
-                    if !conn.is_stale() { return conn }
+                    if !conn.is_stale() {
+                        let mut conn = conn
+                        conn.place = place
+                        return conn
+                    }
                     // The server ends connections that nobody uses for long. The next round takes another one.
-                    self.inner.update(|p| { p.active = p.active.saturating_sub(1) })
                 }
                 Create {
-                    let conn = Client.connect_config(&self.config) else err {
-                        self.inner.update(|p| { p.give_back() })
-                        fail err
-                    }
+                    let mut conn = try Client.connect_config(&self.config)
                     self.inner.update(|p| { p.total_created += 1 })
+                    conn.place = place
                     return conn
                 }
             }
@@ -1799,16 +1913,18 @@ pub struct Pool {
 
     /// Returns `conn` to the pool for reuse, or closes it if broken, closed, or `max_idle` is full.
     pub fn release(&self, conn: Client) {
+        let mut conn = conn
+        // It goes back at the end of this function, when the connection is there for the next one.
+        let _place = conn.place.take()
         // One inside of a transaction, with a subscription or with another database would surprise the next user.
         if !conn.is_clean() {
             conn.close()
-            self.inner.update(|p| { p.give_back() })
             return
         }
+        conn.timeout_ms = self.config.timeout_ms
         self.inner.update_with(conn, |p, c| {
             // One too many just goes away. A goodbye to the server would keep everybody waiting here.
             if !p.closed && p.idle.len() < p.max_idle { p.idle.push(c) }
-            p.give_back()
         })
     }
 

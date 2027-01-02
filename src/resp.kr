@@ -121,7 +121,6 @@ pub enum Value {
         }
     }
 
-    /// Returns `true` if this value is the simple string `"OK"`.
     /// Returns `true` for news that the server sends by itself with RESP3, such as a message of a channel.
     pub fn is_push(&self) -> bool {
         return when self {
@@ -130,6 +129,33 @@ pub enum Value {
         }
     }
 
+    /// The text of an error, or `none` if this isn't one.
+    fn error_text(&self) -> &str? from self {
+        return when self {
+            Error(msg) | BlobError(msg) { msg }
+            _ { none }
+        }
+    }
+
+    /// The first word of a list, such as `message` or `subscribe` in what comes from a channel.
+    fn kind(&self) -> &str? from self {
+        let items = self.as_array() else { return none }
+        if items.is_empty() { return none }
+        return when &items[0] {
+            Bulk(bytes) { bytes.text() }
+            Simple(s) { s }
+            _ { none }
+        }
+    }
+
+    /// What stands after `kind` in it, such as the name of a channel.
+    fn second_text(&self) -> str? {
+        let items = self.as_array() else { return none }
+        if items.len() < 2 { return none }
+        return items[1].as_str()
+    }
+
+    /// Returns `true` if this value is the simple string `"OK"`.
     pub fn is_ok(&self) -> bool {
         return when self {
             Simple(s) { s == "OK" }
@@ -186,9 +212,9 @@ pub enum Value {
         return when self {
             Double(f) { f }
             Int(n) { n as float }
-            Simple(s) { s.parse_float() }
+            Simple(s) { parse_double(s) }
             Bulk(bytes) {
-                if let t = bytes.text() { t.parse_float() } else { none }
+                if let t = bytes.text() { parse_double(t) } else { none }
             }
             _ { none }
         }
@@ -219,6 +245,16 @@ pub enum Value {
             Map(entries) { entries }
             _ { none }
         }
+    }
+}
+
+/// A score can be infinite, and Redis writes that in words.
+fn parse_double(text: &str) -> float? {
+    return when text {
+        "inf" | "+inf" { float.inf }
+        "-inf" { -float.inf }
+        "nan" | "-nan" { float.nan }
+        _ { text.parse_float() }
     }
 }
 

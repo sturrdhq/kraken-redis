@@ -1688,7 +1688,7 @@ test "a connection inside a transaction or with a subscription doesn't go back t
             return
         }
         when changing {
-            "subscribe" { c.subscribe(&["news"]) else _ { assert(false) } }
+            "subscribe" { c.subscribe(&["news"]) else err { assert(err.contains("confirm"), err) } }
             "pipeline" {
                 let mut p = redis.Pipeline.new()
                 p.cmd(&["multi"])
@@ -1842,4 +1842,190 @@ test "addresses: an @ in the password, IPv6, and no password in an error" {
         }
         assert(false, cfg.host.copy())
     }
+}
+
+/// Like `answers`, but for any number of connections, and each one gets all of them.
+fn answers_for_each(answers: [str]) -> u16 {
+    let listener = net.TcpListener.bind("127.0.0.1", 0) else { return 0u16 }
+    let port = listener.port()
+    sync.spawn(|| {
+        while true {
+            let stream = listener.accept(3000) else _ { return }
+            let mine = answers.copy()
+            sync.spawn(|| {
+                let mut stream = stream
+                for answer in &mine {
+                    let mut got: [u8] = []
+                    let n = stream.read(&mut got, 65536, 3000) else 0usize
+                    if n == 0 { return }
+                    stream.write_all(answer.bytes(), 3000) else _ { return }
+                }
+                let mut rest: [u8] = []
+                let _ = stream.read(&mut rest, 1, 3000) else 0usize
+            })
+        }
+    })
+    return port
+}
+
+fn list_of(words: &[&str]) -> str {
+    let mut out = f"*{words.len()}\r\n"
+    for word in words { out.push_str(&bulk(word)) }
+    return out
+}
+
+test "the pool gets a place back after a panic, and when nobody calls release" {
+    let port = answers_for_each([str("+PONG\r\n")])
+    let pool = Pool.new(Config.new("127.0.0.1", port), 1, 1).with_acquire_timeout(1000)
+    let is_fine = sync.catch_panic(|| {
+        let n = pool.with_conn(|c| {
+            let _ = try c.ping()
+            let empty: [int] = []
+            return empty[0]
+        }) else -1
+        assert(n == -1)
+    })
+    assert(!is_fine)
+    assert(pool.stats().active == 0)
+    if true {
+        let c = pool.acquire() else err {
+            assert(false, err)
+            return
+        }
+        assert(pool.stats().active == 1)
+        assert(!c.is_closed())
+    }
+    assert(pool.stats().active == 0)
+    let pong = pool.with_conn(|c| try c.ping()) else err { err }
+    assert(pong == "PONG", pong)
+}
+
+test "a message that comes while channels are added isn't lost and isn't counted as an answer" {
+    let first = f"{list_of(&["subscribe", "a"])}{list_of(&["message", "a", "early"])}{list_of(&["subscribe", "b"])}"
+    let last = f"{list_of(&["unsubscribe", "a"])}{list_of(&["message", "b", "late"])}{list_of(&["unsubscribe", "b"])}"
+    let port = answers_for_each([first, last, str("+PONG\r\n")])
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.subscribe(&["a", "b"]) else err { assert(false, err) }
+    let early = c.next_message() else err {
+        assert(false, err)
+        return
+    }
+    assert(early.payload == "early", early.payload)
+    // Without names, the server answers once for each channel.
+    c.unsubscribe(&[]) else err { assert(false, err) }
+    let pong = c.ping() else err { err }
+    assert(pong == "PONG", pong)
+    let late = c.next_message() else err {
+        assert(false, err)
+        return
+    }
+    assert(late.payload == "late", late.payload)
+}
+
+test "RESP3: a message in front of an answer isn't taken for the answer" {
+    let port = answers_for_each([
+        str(">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n"),
+        str(
+            ">3\r\n$7\r\nmessage\r\n$1\r\na\r\n$2\r\nhi\r\n>2\r\n$10\r\ninvalidate\r\n_\r\n$3\r\none\r\n",
+        ),
+        // A list of the user that only looks like a message.
+        list_of(&["message", "a", "b"]),
+    ])
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    c.subscribe(&["a"]) else err { assert(false, err) }
+    let one = c.get("x") else err { err }
+    assert((one else "") == "one")
+    let words = c.lrange("l", 0, -1) else _ { [] }
+    assert(words.len() == 3)
+    let m = c.next_message() else err {
+        assert(false, err)
+        return
+    }
+    assert(m.payload == "hi")
+}
+
+test "a command with an answer for each channel is refused, and nothing is sent" {
+    let port = answers_for_each([str("+PONG\r\n")])
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    let one = c.cmd(&["SUBSCRIBE", "a", "b"]) else err {
+        assert(err.contains("once for each channel"), err)
+        redis.Value.Null
+    }
+    assert(one.is_null())
+    let mut p = Pipeline.new()
+    p.cmd(&["GET", "a"])
+    p.cmd(&["unsubscribe"])
+    let many = c.exec_pipeline(&p) else _ { [] }
+    assert(many.is_empty())
+    let pong = c.ping() else err { err }
+    assert(pong == "PONG", pong)
+}
+
+fn idle_after(first: &str, second: &str, answer: &str) -> usize {
+    let port = answers_for_each([str("+OK\r\n"), answer.copy()])
+    let pool = Pool.new(Config.new("127.0.0.1", port), 1, 1)
+    let mut c = pool.acquire() else _ { return 9 }
+    let _ = c.cmd(&[first, "k"]) else _ { redis.Value.Null }
+    let _ = c.cmd(&[second]) else _ { redis.Value.Null }
+    pool.release(c)
+    return pool.idle_count()
+}
+
+test "a connection is only free after the transaction has really ended" {
+    assert(idle_after("MULTI", "EXEC", "*0\r\n") == 1)
+    assert(idle_after("MULTI", "EXEC", "*-1\r\n") == 1)
+    assert(idle_after("MULTI", "EXEC", "-EXECABORT because of an error before\r\n") == 1)
+    assert(idle_after("MULTI", "DISCARD", "+OK\r\n") == 1)
+    assert(idle_after("WATCH", "UNWATCH", "+OK\r\n") == 1)
+    assert(idle_after("MULTI", "EXEC", "-NOPERM not allowed\r\n") == 0)
+    assert(idle_after("MULTI", "UNWATCH", "+QUEUED\r\n") == 0)
+    assert(idle_after("WATCH", "DISCARD", "-ERR DISCARD without MULTI\r\n") == 0)
+}
+
+test "infinite scores, and a score that isn't a number is an error" {
+    let port = answers_for_each([
+        str(",inf\r\n"),
+        bulk("-inf"),
+        list_of(&["a", "inf", "b", "1e+30"]),
+        list_of(&["a", "oops"]),
+    ])
+    let mut c = Client.connect("127.0.0.1", port) else _ {
+        assert(false)
+        return
+    }
+    for expected in [float.inf, -float.inf] {
+        let score = c.zscore("z", "a") else _ { none }
+        assert((score else 0.0) == expected)
+    }
+    let all = c.zrange_with_scores("z", 0, -1) else _ { [] }
+    assert(all.len() == 2 && all[0].score == float.inf && all[1].score == 1e30)
+    let wrong = c.zrange_with_scores("z", 0, -1) else err {
+        assert(err.contains("isn't a number"), err)
+        return
+    }
+    assert(false, f"{wrong.len()}")
+}
+
+test "a limit that one user changed is the usual one again for the next" {
+    let port = answers_for_each([str("+PONG\r\n")])
+    let pool = Pool.new(Config.new("127.0.0.1", port).with_timeout(4000), 1, 1)
+    for _ in 0..2 {
+        let mut c = pool.acquire() else _ {
+            assert(false)
+            return
+        }
+        assert(c.timeout_ms == 4000)
+        c.timeout_ms = 1
+        pool.release(c)
+    }
+    assert(pool.stats().total_created == 1)
 }

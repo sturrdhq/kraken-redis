@@ -34,7 +34,8 @@ fn main() fails str {
 ## When something goes wrong
 
 - A command that fails halfway, for example after a timeout, ends its connection. The answer could still come later, and the next command would take it for its own. `is_closed()` tells you, and the pool throws such a connection away by itself.
-- The pool also doesn't keep a connection that is still inside a transaction, has a subscription, or has another database.
+- The pool also doesn't keep a connection that is still inside a transaction, has a subscription, or has another database. A place in the pool comes back by itself after a panic, or when a connection goes away without `release`.
+- Messages that arrive while you wait for something else are kept, and `next_message` gives them later.
 - A value that isn't UTF-8 text is an error for the functions that give text. Read it with `get_bytes`, or with `cmd` and `as_bytes`.
 
 ## License
